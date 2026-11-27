@@ -197,12 +197,17 @@ def _find_best_relocation(
             new_tail, new_tail_offset = _extract_tail_anchor(seg, offset, anchor)
             return best[0], best[1], pointer.snippet_hash, offset, new_tail, new_tail_offset
 
-    # 旧指针缺少尾偏移时，只有原指纹能确认片段边界。
-    if pointer.tail_offset is None:
+    # 未知尾偏移的多行块无法用首锚点和旧行数确认末尾，仅无尾锚点的单行指针可进入 Stage 2。
+    if pointer.tail_offset is None and (span > 1 or tail_anchor):
         return None
 
     # 阶段 1.5：段落内部增删导致指纹改变时，利用唯一首锚点 + 尾锚点执行伸缩自愈
-    if len(anchor) >= 6 and len(tail_anchor) >= 6 and tail_anchor != anchor:
+    if (
+        pointer.tail_offset is not None
+        and len(anchor) >= 6
+        and len(tail_anchor) >= 6
+        and tail_anchor != anchor
+    ):
         exact_starts = [idx + 1 for idx, ln in enumerate(lines) if anchor in ln.strip()]
         if len(exact_starts) == 1:
             anchor_line = exact_starts[0]

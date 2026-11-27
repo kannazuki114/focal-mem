@@ -264,6 +264,7 @@ class FocalDatabase:
 
     def _open_existing_schema(self) -> None:
         """校验既有数据库表结构完整性，仅在 schema 版本落后时升级，绝不创建新库或覆写异构文件。"""
+        assert_storage_path_safe(self.db_path.parent, self.db_path)
         required_tables = {"memories", "causal_edges", "pointers", "conflicts", "dream_queue", "memories_fts"}
         try:
             with self.connect(read_only=True) as conn:

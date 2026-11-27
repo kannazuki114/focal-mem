@@ -125,9 +125,6 @@ def main() -> int:
     db = cfg["db"]
     if cfg.get("portable"):
         ws = str((here / "../../..").resolve())
-        db_p = Path(db)
-        if not db_p.is_absolute():
-            db = str((Path(ws) / db_p).resolve())
     return focal_main(["--workspace", ws, "--db", db, "hook", event])
 
 

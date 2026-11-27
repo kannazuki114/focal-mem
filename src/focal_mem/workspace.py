@@ -211,7 +211,29 @@ def assert_storage_path_safe(workspace_dir: Path, db_path: Path) -> None:
     if not db_path.is_absolute() or ".." in db_path.parts:
         raise ValueError(f"工作区 {workspace_dir} 的数据库存储路径必须为规范化绝对路径: {db_path}")
 
-    for directory in reversed(db_path.parents):
+    # 从工作区边界向下检查原路径，允许系统级软链或挂载别名出现在边界以上。
+    ws_abs = workspace_dir if workspace_dir.is_absolute() else workspace_dir.absolute()
+    parents = db_path.parents
+    check_count = 1
+    if is_same_or_within(db_path.parent, ws_abs):
+        check_count = len(db_path.parent.parts) - len(ws_abs.parts)
+    else:
+        for index in range(len(parents) - 1, -1, -1):
+            directory = parents[index]
+            if is_same_directory(directory, ws_abs):
+                check_count = index
+                break
+            try:
+                resolved = directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if is_same_or_within(resolved, ws_abs):
+                # 别名直接通往工作区子目录时也检查别名本身。
+                check_count = index + 1
+                break
+
+    # 直接建库或使用外置库时，始终检查数据库的直接父目录。
+    for directory in reversed(parents[:max(1, check_count)]):
         if directory == Path(directory.anchor):
             continue
         st = _storage_stat(directory)
@@ -220,9 +242,8 @@ def assert_storage_path_safe(workspace_dir: Path, db_path: Path) -> None:
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"数据库父路径已存在但不是目录: {directory}")
 
-    focal_dir = db_path.parent
     for suffix in ("", "-wal", "-shm", "-journal"):
-        target = focal_dir / f"{db_path.name}{suffix}"
+        target = db_path.with_name(db_path.name + suffix)
         st = _storage_stat(target)
         if st is not None and not stat.S_ISREG(st.st_mode):
             raise ValueError(f"数据库路径被异常文件类型占用（非普通文件）: {target}")

@@ -587,7 +587,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             "forget",
             "supersede",
         }:
-            base_dir, db_path, existing_engine = _try_get_existing_engine(args.workspace, args.db)
+            hook_payload: dict[str, Any] | None = None
+            target_workspace = args.workspace
+            if args.command == "hook":
+                hook_payload = _read_stdin_json()
+                has_explicit_target = bool(
+                    args.workspace
+                    or args.db
+                    or os.environ.get("FOCAL_MEM_WORKSPACE")
+                    or os.environ.get("FOCAL_MEM_DB")
+                )
+                if not has_explicit_target:
+                    from focal_mem.workspace import parse_allowed_roots_env, select_hook_workspace
+
+                    selected_ws, _ = select_hook_workspace(
+                        hook_payload, allowed_roots=parse_allowed_roots_env()
+                    )
+                    if selected_ws is None:
+                        print(json.dumps({"decision": "allow"}) if args.event == "stop" else "{}")
+                        return 0
+                    target_workspace = str(selected_ws)
+
+            base_dir, db_path, existing_engine = _try_get_existing_engine(target_workspace, args.db)
             if existing_engine is None:
                 from focal_mem.dreamer import empty_dream_report
                 from focal_mem.engine import FocalEngine, empty_bootstrap_pack, empty_graph_result
@@ -741,7 +762,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "hook":
-            payload = _read_stdin_json()
+            assert hook_payload is not None
+            payload = hook_payload
             if args.event == "session-start":
                 pack = engine.bootstrap(project_id=args.project, l2_limit=8)
                 has_data = any(
@@ -770,17 +792,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 raw_input = payload.get("lastUserInput")
                 last_input = raw_input.strip() if isinstance(raw_input, str) else ""
-                transcript_path = payload.get("transcriptPath")
+                raw_transcript = payload.get("transcriptPath")
+                transcript_path = raw_transcript.strip() if isinstance(raw_transcript, str) else ""
                 conv_id = str(payload.get("conversationId") or "default")
 
                 dialogue_slice = ""
                 commit_cursor: Callable[[], None] = lambda: None
                 dialogue_advanced = False
-                if isinstance(transcript_path, str) and transcript_path.strip():
-                    cursor_file = db_path.parent / "hook_cursors.json"
-                    dialogue_slice, commit_cursor, dialogue_advanced = _prepare_transcript_dialogue(
-                        str(base_dir / transcript_path), cursor_file, conv_id
-                    )
+                if transcript_path:
+                    transcript_file = Path(transcript_path)
+                    # Windows 的仅根路径或盘符相对路径无法相对于所选工作区解释。
+                    if transcript_file.is_absolute() or not transcript_file.anchor:
+                        resolved_transcript = base_dir / transcript_file
+                        cursor_file = db_path.parent / "hook_cursors.json"
+                        dialogue_slice, commit_cursor, dialogue_advanced = _prepare_transcript_dialogue(
+                            str(resolved_transcript), cursor_file, conv_id
+                        )
 
                 snippet = "\n".join(part for part in (last_input, dialogue_slice) if part).strip()
                 if snippet:

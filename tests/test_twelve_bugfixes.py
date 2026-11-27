@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import runpy
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -15,7 +17,8 @@ import httpx
 import pytest
 from mcp import Client
 
-from focal_mem import cli, db as db_module, engine as engine_module
+from focal_mem import cli, db as db_module, engine as engine_module, workspace
+from focal_mem.adapters import generate_client_adapter
 from focal_mem.cli import main
 from focal_mem.db import FocalDatabase
 from focal_mem.dreamer import DreamerConfig, FocalDreamer
@@ -23,7 +26,8 @@ from focal_mem.engine import FocalEngine
 from focal_mem.mcp_server import create_mcp_server
 from focal_mem.migration import migrate_legacy_project
 from focal_mem.models import ConflictRecord, DreamTaskRecord, EdgeRelation, MemoryKind, MemoryRecord, MemoryStatus, MemoryTier
-from focal_mem.pointer import build_pointer
+from focal_mem.pointer import build_pointer, compute_snippet_hash
+from test_dynamic_workspace_routing import _link_directory
 
 
 _MCP_TOOLS = {
@@ -854,3 +858,254 @@ def test_migration_preserves_declared_external_pointer_and_queue_source(tmp_path
         dst.hydrate_pointer(ptr_id)
     (saved,) = dst.db.list_pending_dream_tasks()
     assert Path(saved.payload["source_uri"]) == outside
+
+
+@pytest.mark.parametrize(
+    "version,original",
+    [
+        pytest.param(2, "opening anchor", id="v2-single"),
+        pytest.param(3, "opening anchor", id="v3-single"),
+        pytest.param(2, "{\nopening anchor\nother line\n}", id="v2-block"),
+        pytest.param(3, "{\nopening anchor\nother line\n}", id="v3-block"),
+    ],
+)
+def test_turn5_migrated_pointer_relocation_preserves_range(tmp_path: Path, version: int, original: str) -> None:
+    """单行旧指针可用 Stage 2，未知尾偏移的多行块必须先通过原指纹校验。"""
+    db_path = tmp_path / "focal.db"
+    source = tmp_path / "source.txt"
+    source.write_text(original, encoding="utf-8")
+    engine = FocalEngine(db_path, base_dir=tmp_path)
+    span = len(original.splitlines())
+    result = engine.commit_memory(
+        title="旧指针", content="原文", file_path=source.name, start_line=1, end_line=span,
+    )
+    pointer_id = result["memory"]["pointers"][0]["id"]
+    with engine.db.transaction() as conn:
+        conn.execute("ALTER TABLE pointers DROP COLUMN tail_offset")
+        if version == 2:
+            conn.execute("ALTER TABLE pointers DROP COLUMN tail_anchor")
+        conn.execute(f"PRAGMA user_version = {version}")
+    engine = FocalEngine(db_path, base_dir=tmp_path, create_if_missing=False)
+    before = engine.db.get_pointer(pointer_id)
+    assert before.tail_offset is None
+    assert before.tail_anchor == ("other line" if version == 3 and span > 1 else "")
+
+    edited = "opening anchor revised" if span == 1 else original.replace("other line", "inserted line\nother line")
+    source.write_text(f"preamble\n{edited}", encoding="utf-8")
+    moved = engine.hydrate_pointer(pointer_id, context_lines=0)
+    saved = engine.db.get_pointer(pointer_id)
+    if span == 1:
+        assert moved.healed and moved.content == f"2: {edited}"
+        assert (saved.start_line, saved.end_line, saved.anchor_offset, saved.tail_anchor, saved.tail_offset) == (
+            2, 2, 0, "", 0,
+        )
+        assert saved.snippet_hash == compute_snippet_hash(edited)
+        assert engine.hydrate_pointer(pointer_id, context_lines=0).status_note == "ok"
+        return
+
+    assert not moved.healed and moved.status_note == "drifted_unverified"
+    assert saved == before
+    source.write_text(f"preamble\n{original}", encoding="utf-8")
+    moved = engine.hydrate_pointer(pointer_id, context_lines=0)
+    saved = engine.db.get_pointer(pointer_id)
+    assert moved.healed and moved.content.splitlines()[-1] == "5: }"
+    assert (saved.start_line, saved.end_line, saved.tail_anchor, saved.tail_offset) == (2, 5, "other line", 1)
+    assert saved.snippet_hash == before.snippet_hash
+
+
+def test_turn5_database_accepts_link_above_storage(tmp_path: Path, capsys) -> None:
+    """允许存储边界之外的目录别名，并通过直接建库和外置 CLI 建库验证。"""
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    _link_directory(alias, real, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+
+    db = FocalDatabase(alias / "direct" / "focal.db")
+    assert db.db_path.samefile(real / "direct" / "focal.db")
+    assert main([
+        "--workspace", str(project), "--db", str(alias / "external" / "custom.db"),
+        "commit", "--title", "外置数据库", "--content", "通过目录别名建库",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["memory"]["title"] == "外置数据库"
+    assert (real / "external" / "custom.db").is_file()
+    assert not (project / ".focal").exists()
+
+
+@pytest.mark.parametrize("route", ["default", "nested", "alias", "subdirectory-alias", "case", "external"])
+def test_turn5_cli_blocks_linked_storage_components(tmp_path: Path, capsys, route: str) -> None:
+    """CLI 识别工作区路径别名，逐级检查内部存储目录，并拦截外置库的直接父目录链接。"""
+    real = tmp_path / "real"
+    project = real / "project"
+    project.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "storage").mkdir(parents=True)
+    pivot = project / (".focal" if route == "default" else "pivot")
+    if route == "external":
+        pivot = tmp_path / "external"
+    if route == "subdirectory-alias":
+        pivot = project / "subdirectory" / "pivot"
+        pivot.parent.mkdir()
+    _link_directory(pivot, outside, tmp_path)
+
+    args = ["--workspace", str(project)]
+    if route != "default":
+        custom = pivot / "storage" / "custom.db"
+        if route == "alias":
+            alias = tmp_path / "alias"
+            _link_directory(alias, real, tmp_path)
+            custom = alias / "project" / "pivot" / "storage" / "custom.db"
+        elif route == "subdirectory-alias":
+            alias = tmp_path / "alias"
+            _link_directory(alias, pivot.parent, tmp_path)
+            custom = alias / "pivot" / "storage" / "custom.db"
+        elif route == "case" and os.name == "nt":
+            custom = real / "PROJECT" / "pivot" / "storage" / "custom.db"
+        elif route == "external":
+            custom = pivot / "custom.db"
+        args.extend(["--db", str(custom)])
+    assert main([*args, "commit", "--title", "拦截", "--content", "不得写入链接目标"]) == 1
+    assert "符号链接或 Junction" in json.loads(capsys.readouterr().out)["error"]
+    assert list(outside.iterdir()) == [outside / "storage"]
+    assert not list((outside / "storage").iterdir())
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["dangling", "existing"])
+def test_turn5_direct_database_rejects_linked_parent(tmp_path: Path, existing: bool) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    _link_directory(alias, real, tmp_path)
+    if existing:
+        FocalDatabase(real / "focal.db")
+    else:
+        real.rmdir()
+
+    with pytest.raises(ValueError, match="符号链接或 Junction"):
+        FocalDatabase(alias / "focal.db")
+    assert real.exists() == existing
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"], ids=["database", "wal", "shm", "journal"])
+def test_turn5_storage_rejects_linked_database_and_sidecars(tmp_path: Path, suffix: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    db_path = project / "focal.db"
+    link = db_path.with_name(db_path.name + suffix)
+    target = tmp_path / "missing"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+        # 无创建文件符号链接权限时，以同一 SQLite 文件名上的真实 Junction 验证重解析点拦截。
+        target.mkdir()
+        _link_directory(link, target, tmp_path)
+        target.rmdir()
+
+    with pytest.raises(ValueError, match="符号链接或 Junction"):
+        workspace.assert_storage_path_safe(project, db_path)
+    assert not target.exists()
+
+
+def test_turn5_portable_hook_keeps_storage_path_for_cli_validation(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = FocalEngine(outside / "focal.db", base_dir=outside)
+    _link_directory(project / ".focal", outside, tmp_path)
+    files = generate_client_adapter("antigravity", project, project / ".focal" / "focal.db", portable=True)
+    runner = next(path for path in files if path.name == "run_hook.py")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(runner), "stop"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"lastUserInput":"不得写入外部库"}'))
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(runner), run_name="__main__")
+    assert exit_info.value.code == 1
+    assert "符号链接或 Junction" in json.loads(capsys.readouterr().out)["error"]
+    assert target.db.list_pending_dream_tasks() == []
+
+
+@pytest.fixture
+def isolated_hook_cwd(tmp_path: Path, monkeypatch) -> Path:
+    cwd = tmp_path / "launcher"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.delenv("FOCAL_MEM_WORKSPACE", raising=False)
+    monkeypatch.delenv("FOCAL_MEM_DB", raising=False)
+    monkeypatch.setenv("FOCAL_MEM_ALLOWED_ROOTS", str(tmp_path))
+    return cwd
+
+
+@pytest.mark.parametrize("event,expected", [("session-start", {}), ("stop", {"decision": "allow"})])
+@pytest.mark.parametrize("payload_kind", ["ambiguous", "missing", "disallowed"])
+def test_turn5_cli_hook_skips_unroutable_payload_without_storage(
+    tmp_path: Path, isolated_hook_cwd: Path, monkeypatch, capsys, event: str, expected: dict, payload_kind: str,
+) -> None:
+    project = tmp_path / "project"
+    fresh = tmp_path / "fresh"
+    project.mkdir()
+    fresh.mkdir()
+    launcher = FocalEngine(isolated_hook_cwd / ".focal" / "focal.db", base_dir=isolated_hook_cwd)
+    launcher.commit_memory(title="启动目录哨兵", content="不得注入", tier=MemoryTier.L1_PINNED)
+    engine = FocalEngine(project / ".focal" / "focal.db", base_dir=project)
+    engine.commit_memory(title="项目哨兵", content="不得注入", tier=MemoryTier.L1_PINNED)
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"role":"user","text":"不得收录"}\n', encoding="utf-8")
+    payload = {"lastUserInput": "不得入队", "transcriptPath": str(transcript)}
+    if payload_kind == "ambiguous":
+        payload["workspacePaths"] = [str(project), str(fresh)]
+    elif payload_kind == "disallowed":
+        monkeypatch.setenv("FOCAL_MEM_ALLOWED_ROOTS", str(fresh))
+        payload["workspacePaths"] = [str(project)]
+        payload["cwd"] = str(project)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert main(["hook", event]) == 0
+    assert json.loads(capsys.readouterr().out) == expected
+    for candidate in (engine, launcher):
+        # 必须在调用只读 SQLite 查询前检查目录干净，避免 ro 连接打开 WAL 时生成 -wal/-shm 侧车文件。
+        assert set(candidate.db.db_path.parent.iterdir()) == {candidate.db.db_path}
+        assert candidate.db.list_pending_dream_tasks() == []
+    assert not list(fresh.iterdir())
+
+
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute", "relative"])
+def test_turn5_cli_hooks_route_by_nested_cwd_and_trim_transcript(
+    tmp_path: Path, isolated_hook_cwd: Path, monkeypatch, capsys, absolute: bool,
+) -> None:
+    selected = tmp_path / "selected"
+    other = tmp_path / "other"
+    nested = selected / "src"
+    nested.mkdir(parents=True)
+    other.mkdir()
+    selected_engine = FocalEngine(selected / ".focal" / "focal.db", base_dir=selected)
+    other_engine = FocalEngine(other / ".focal" / "focal.db", base_dir=other)
+    selected_engine.commit_memory(title="所选项目哨兵", content="应当注入", tier=MemoryTier.L1_PINNED)
+    other_engine.commit_memory(title="另一项目哨兵", content="不得注入", tier=MemoryTier.L1_PINNED)
+    transcript = selected / "logs" / "会话 空格.jsonl"
+    transcript.parent.mkdir()
+    transcript.write_text('{"role":"user","text":"从所选项目读取转录"}\n', encoding="utf-8")
+    transcript_arg = transcript if absolute else transcript.relative_to(selected)
+    payload = {
+        "workspacePaths": [str(other), str(selected)], "cwd": str(nested),
+        "transcriptPath": f"\t {transcript_arg} \n", "conversationId": "turn5",
+    }
+
+    def hook(event: str) -> dict:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert main(["hook", event]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    snapshot = hook("session-start")["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "所选项目哨兵" in snapshot and "另一项目哨兵" not in snapshot
+    assert hook("stop") == hook("stop") == {"decision": "allow"}
+    (task,) = selected_engine.db.list_pending_dream_tasks()
+    assert task.payload["text"] == "从所选项目读取转录"
+    cursor = selected_engine.db.db_path.parent / "hook_cursors.json"
+    assert list(json.loads(cursor.read_bytes()).values()) == [transcript.stat().st_size]
+    assert other_engine.db.list_pending_dream_tasks() == []
+    assert not (other_engine.db.db_path.parent / cursor.name).exists()
+    assert not (isolated_hook_cwd / ".focal").exists()
