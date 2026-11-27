@@ -5,12 +5,14 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -187,27 +189,44 @@ def _clean_json_text(raw: str) -> str:
     return stripped
 
 
+def _select_provider(provider: str, base_url: str, model: str) -> str:
+    """优先使用显式协议，其次根据网关，再根据无网关时的模型判定。"""
+    if provider in {"gemini", "openai"}:
+        return provider
+    if base_url:
+        endpoint = urlsplit(base_url)
+        if (
+            endpoint.hostname == "generativelanguage.googleapis.com"
+            and not endpoint.path.rstrip("/").endswith("/openai")
+        ):
+            return "gemini"
+        return "openai"
+    return "gemini" if model.lower().startswith("gemini") else "openai"
+
+
 @dataclass(slots=True)
 class DreamerConfig:
     """微睡眠整理器可选外部小模型配置，支持 OpenAI-compatible 与原生 Gemini REST。"""
 
     api_key: str | None = None
-    base_url: str = "https://api.openai.com/v1"
-    model: str = "gpt-4o-mini"
+    base_url: str = ""
+    model: str = ""
     provider: str = "auto"
     timeout_seconds: float = 20.0
 
     def __post_init__(self) -> None:
-        cleaned_url = (self.base_url or "").strip().rstrip("/")
-        self.base_url = cleaned_url or "https://api.openai.com/v1"
         self.provider = (self.provider or "auto").strip().lower()
+        self.base_url = (self.base_url or "").strip().rstrip("/")
+        self.model = (self.model or "").strip()
+        if self.resolved_provider() == "gemini":
+            self.base_url = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
+            self.model = self.model or "gemini-2.5-flash"
+        else:
+            self.base_url = self.base_url or "https://api.openai.com/v1"
+            self.model = self.model or "gpt-4o-mini"
 
     def resolved_provider(self) -> str:
-        if self.provider in {"gemini", "openai"}:
-            return self.provider
-        if "generativelanguage.googleapis.com" in self.base_url.lower() or self.model.lower().startswith("gemini"):
-            return "gemini"
-        return "openai"
+        return _select_provider(self.provider, self.base_url, self.model)
 
     @classmethod
     def from_env(cls) -> DreamerConfig:
@@ -216,35 +235,21 @@ class DreamerConfig:
         openai_key = os.environ.get("OPENAI_API_KEY")
         raw_provider = (os.environ.get("FOCAL_LLM_PROVIDER") or "auto").strip().lower()
         explicit_url = os.environ.get("FOCAL_LLM_BASE_URL")
-        explicit_model = os.environ.get("FOCAL_LLM_MODEL")
+        explicit_model = (os.environ.get("FOCAL_LLM_MODEL") or "").strip()
+        clean_url = explicit_url.strip().rstrip("/") if explicit_url else ""
 
-        if raw_provider == "gemini":
+        chosen_provider = _select_provider(raw_provider, clean_url, explicit_model)
+        if (
+            raw_provider not in {"gemini", "openai"}
+            and not clean_url and not explicit_model and not focal_key and not openai_key and gemini_key
+        ):
             chosen_provider = "gemini"
-        elif raw_provider == "openai":
-            chosen_provider = "openai"
-        elif explicit_url and "generativelanguage.googleapis.com" in explicit_url.lower():
-            chosen_provider = "gemini"
-        elif explicit_model and explicit_model.lower().startswith("gemini") and not openai_key and not focal_key:
-            chosen_provider = "gemini"
-        elif not focal_key and not openai_key and gemini_key:
-            chosen_provider = "gemini"
-        else:
-            chosen_provider = "openai"
-
-        if chosen_provider == "gemini":
-            api_key = focal_key or gemini_key
-            default_url = "https://generativelanguage.googleapis.com/v1beta"
-            default_model = "gemini-2.5-flash"
-        else:
-            api_key = focal_key or openai_key
-            default_url = "https://api.openai.com/v1"
-            default_model = "gpt-4o-mini"
 
         return cls(
-            api_key=api_key,
-            base_url=explicit_url if explicit_url is not None else default_url,
-            model=explicit_model if explicit_model is not None else default_model,
-            provider=raw_provider,
+            api_key=focal_key or (gemini_key if chosen_provider == "gemini" else openai_key),
+            base_url=clean_url,
+            model=explicit_model,
+            provider=chosen_provider,
         )
 
 
@@ -503,7 +508,9 @@ class FocalDreamer:
                         valid_to=utc_now_iso(),
                         conn=conn,
                     )
-                    self.db.resolve_conflicts_for_memory(fresh_dup.id, status=ConflictStatus.DISMISSED, conn=conn)
+                    self.db.redirect_conflicts(
+                        fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn
+                    )
 
                 dropped_ids.add(dup.id)
                 merged_count += 1
@@ -520,7 +527,7 @@ class FocalDreamer:
         errors = 0
 
         file_cache: dict[Path, list[str] | None] = {}
-        pending_updates: list[tuple[str, int, int, str, int, str]] = []
+        pending_updates = []
 
         for ptr in pointers:
             if ptr.source_type != "file":
@@ -545,10 +552,8 @@ class FocalDreamer:
                     defer_write=True,
                     cached_lines=cached_lines,
                 )
-                if res.healed and update_tuple is not None:
-                    eff_start, eff_end, new_hash, new_offset, new_tail = update_tuple
-                    pending_updates.append((ptr.id, eff_start, eff_end, new_hash, new_offset, new_tail))
-                    healed += 1
+                if update_tuple is not None:
+                    pending_updates.append((ptr, update_tuple, res.healed))
                 elif res.status_note.startswith("missing_file"):
                     missing += 1
                 elif res.status_note == "drifted_unverified":
@@ -559,10 +564,19 @@ class FocalDreamer:
 
         if pending_updates:
             with self.db.transaction() as conn:
-                for ptr_id, s_ln, e_ln, h_val, off, tail_anc in pending_updates:
-                    self.db.update_pointer_location(
-                        ptr_id, s_ln, e_ln, h_val, anchor_offset=off, tail_anchor=tail_anc, conn=conn
-                    )
+                for ptr, (s_ln, e_ln, h_val, off, tail_anc, tail_off), relocated in pending_updates:
+                    if self.db.update_pointer_location(
+                        ptr.id,
+                        s_ln,
+                        e_ln,
+                        h_val,
+                        anchor_offset=off,
+                        tail_anchor=tail_anc,
+                        tail_offset=tail_off,
+                        expected=ptr,
+                        conn=conn,
+                    ) and relocated:
+                        healed += 1
 
         return {
             "checked": checked,
@@ -671,14 +685,11 @@ class FocalDreamer:
                         raw_kind = str(item.get("kind") or "fact").lower()
                         kind = MemoryKind(raw_kind) if raw_kind in {k.value for k in MemoryKind} else MemoryKind.FACT
                         try:
-                            surprise = max(
-                                0.0,
-                                min(
-                                    1.0,
-                                    float(item.get("surprise", 0.5) if item.get("surprise") is not None else 0.5),
-                                ),
+                            raw_surprise = float(
+                                item.get("surprise", 0.5) if item.get("surprise") is not None else 0.5
                             )
-                        except (TypeError, ValueError):
+                            surprise = max(0.0, min(1.0, raw_surprise)) if math.isfinite(raw_surprise) else 0.5
+                        except (TypeError, ValueError, OverflowError):
                             surprise = 0.5
 
                         commit_kwargs: dict[str, Any] = {

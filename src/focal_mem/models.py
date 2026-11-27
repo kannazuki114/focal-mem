@@ -93,6 +93,7 @@ class PointerRecord(BaseModel):
     anchor_text: str = ""
     anchor_offset: int = Field(default=0, ge=0)
     tail_anchor: str = ""
+    tail_offset: int | None = Field(default=0, ge=0, description="尾锚点距末行的偏移，旧库未知时为空")
     snippet_hash: str = ""
     verified_at: str = Field(default_factory=utc_now_iso)
 
@@ -114,8 +115,8 @@ class MemoryRecord(BaseModel):
     content: str
     tags: list[str] = Field(default_factory=list)
     status: MemoryStatus = MemoryStatus.ACTIVE
-    surprise_score: float = Field(default=0.5, ge=0.0, le=1.0)
-    decay_score: float = Field(default=1.0, ge=0.0, le=1.0)
+    surprise_score: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    decay_score: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
     access_count: int = Field(default=0, ge=0)
     valid_from: str = ""
     valid_to: str | None = None

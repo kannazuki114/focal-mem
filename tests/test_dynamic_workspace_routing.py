@@ -1054,7 +1054,7 @@ def test_dynamic_cli_legacy_migration_contents_and_refusal(tmp_path):
         parent_id=parent["id"], relation=EdgeRelation.DEPENDS_ON,
         file_path=outside.name, start_line=1, end_line=1,
     )["memory"]
-    # A missing original must not be rebound to the target's same-named file.
+    # 已明确旧根目录时，已删除的原文件不能重绑到目标工作区的同名文件。
     outside.unlink()
     central.commit_memory(title="排除其他空间", content="exclude this", project_id="unrelated")
     central.db.add_conflict(ConflictRecord(
@@ -1075,7 +1075,7 @@ def test_dynamic_cli_legacy_migration_contents_and_refusal(tmp_path):
     assert _legacy_snapshot(central_db) == original
     assert not (ws / ".focal").exists()
 
-    args = ("--workspace", ws, "migrate-legacy", "--from-db", central_db)
+    args = ("--workspace", ws, "migrate-legacy", "--from-db", central_db, "--legacy-base-dir", plugin)
     migrated = _run_dynamic_cli(tmp_path, *args)
     assert migrated.returncode == 0, migrated.stderr or migrated.stdout
     report = json.loads(migrated.stdout)

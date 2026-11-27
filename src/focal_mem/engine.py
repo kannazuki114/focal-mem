@@ -183,6 +183,12 @@ def empty_graph_result(
     }
 
 
+def _clamp_unit(value: float, field_name: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{field_name} 必须为有限数值，当前传入: {value}")
+    return max(0.0, min(1.0, float(value)))
+
+
 def prepare_commit_payload(
     *,
     title: str,
@@ -213,12 +219,12 @@ def prepare_commit_payload(
         title=clean_title,
         content=clean_content,
         tags=tags or [],
-        surprise_score=max(0.0, min(1.0, surprise_score)),
+        surprise_score=_clamp_unit(surprise_score, "surprise_score"),
     )
 
     if prebuilt_pointer is not None:
         mem.pointers.append(prebuilt_pointer.model_copy(update={"memory_id": mem.id}))
-    elif file_path is not None:
+    elif file_path and file_path.strip():
         if start_line is None or end_line is None:
             raise ValueError("附加原文指针时必须同时提供 start_line 与 end_line")
         ptr = build_pointer(
@@ -358,8 +364,14 @@ class FocalEngine:
         if not pinned_nodes:
             return []
 
-        existing_open = self.db.list_open_conflicts(project_id=candidate.project_id, limit=500, conn=conn)
-        existing_pairs = {(c.pinned_memory_id, c.candidate_memory_id) for c in existing_open}
+        existing_open = self.db.list_open_conflicts(
+            project_id=candidate.project_id, memory_id=candidate.id, limit=None, conn=conn,
+        )
+        existing_pairs: set[frozenset[str]] = {
+            frozenset((c.pinned_memory_id, c.candidate_memory_id))
+            for c in existing_open
+            if c.candidate_memory_id is not None
+        }
 
         cand_text = f"{candidate.title} {candidate.content}"
         cand_lower = cand_text.lower()
@@ -371,7 +383,7 @@ class FocalEngine:
         for pinned in pinned_nodes:
             if pinned.id == candidate.id:
                 continue
-            if (pinned.id, candidate.id) in existing_pairs:
+            if frozenset((pinned.id, candidate.id)) in existing_pairs:
                 continue
 
             pin_text = f"{pinned.title} {pinned.content}"
@@ -404,7 +416,7 @@ class FocalEngine:
                     severity=severity,
                 )
                 self.db.add_conflict(conflict, conn=conn)
-                existing_pairs.add((pinned.id, candidate.id))
+                existing_pairs.add(frozenset((pinned.id, candidate.id)))
                 conflicts.append(conflict)
         return conflicts
 
@@ -442,7 +454,7 @@ class FocalEngine:
             tags=old_snapshot.tags,
             surprise_score=max(0.75, old_snapshot.surprise_score),
         )
-        if file_path is not None:
+        if file_path and file_path.strip():
             if start_line is None or end_line is None:
                 raise ValueError("附加原文指针时必须同时提供 start_line 与 end_line")
             ptr = build_pointer(
@@ -460,6 +472,16 @@ class FocalEngine:
             if old_mem is None or old_mem.status != MemoryStatus.ACTIVE:
                 raise ValueError(f"待废止记忆状态已变化或不存在: {old_memory_id}")
 
+            # 以事务内最新旧记忆校准替代记忆元数据，防止并发 pin 或改标签丢失
+            new_mem = new_mem.model_copy(
+                update={
+                    "project_id": old_mem.project_id,
+                    "tier": new_tier or old_mem.tier,
+                    "kind": old_mem.kind,
+                    "tags": list(old_mem.tags),
+                    "surprise_score": max(0.75, old_mem.surprise_score),
+                }
+            )
             self.db.insert_memory(new_mem, conn=conn)
             edge = CausalEdgeRecord(
                 project_id=old_mem.project_id,
@@ -785,28 +807,37 @@ class FocalEngine:
         if ptr is None:
             raise ValueError(f"未找到指针: {pointer_id}")
 
-        res = read_pointer(
+        snippet, pending = read_pointer(
             self.db,
             ptr,
             context_lines=max(0, min(50, context_lines)),
             base_dir=self.base_dir,
             allow_outside_base=self.allow_outside_paths,
+            defer_write=True,
             max_lines=max_lines,
             max_chars=max_chars,
         )
-        snippet = res[0] if isinstance(res, tuple) else res
-
         read_ok = snippet.status_note == "ok" or snippet.status_note.startswith("relocated:")
-        if read_ok:
-            mem = self.db.get_memory(ptr.memory_id)
-            if mem is not None and mem.status == MemoryStatus.ACTIVE:
-                target_tier = MemoryTier.L2_GIST if mem.tier == MemoryTier.L3_ARCHIVE else None
-                self.db.update_memory(
-                    ptr.memory_id,
-                    tier=target_tier,
-                    decay_score=1.0,
-                    touch_access=True,
-                )
+        if read_ok and not self.db.read_only:
+            with self.db.transaction() as conn:
+                if self.db.get_pointer(pointer_id, conn=conn) != ptr:
+                    return snippet
+                mem = self.db.get_memory(ptr.memory_id, conn=conn)
+                if mem is not None and mem.status == MemoryStatus.ACTIVE:
+                    if pending is not None:
+                        start, end, snippet_hash, anchor_offset, tail_anchor, tail_offset = pending
+                        self.db.update_pointer_location(
+                            pointer_id, start, end, snippet_hash, anchor_offset=anchor_offset,
+                            tail_anchor=tail_anchor, tail_offset=tail_offset, conn=conn,
+                        )
+                    target_tier = MemoryTier.L2_GIST if mem.tier == MemoryTier.L3_ARCHIVE else None
+                    self.db.update_memory(
+                        ptr.memory_id,
+                        tier=target_tier,
+                        decay_score=1.0,
+                        touch_access=True,
+                        conn=conn,
+                    )
         return snippet
 
     def apply_decay_and_tier_shift(

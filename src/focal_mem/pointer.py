@@ -56,17 +56,16 @@ def _extract_tail_anchor(
     snippet_lines: list[str],
     anchor_offset: int,
     anchor_text: str,
-) -> str:
-    """提取末尾有效锚点文本（与首锚点区分且长度 >= 6），用于支持段落增删行后的伸缩自愈。"""
+) -> tuple[str, int]:
+    """提取位于首锚点之后的末尾有效锚点及其距片段末行的偏移，用于支持段落增删行后的伸缩自愈。"""
     if len(snippet_lines) <= 1:
-        return ""
-    for idx in range(len(snippet_lines) - 1, -1, -1):
-        if idx == anchor_offset:
-            continue
+        return "", 0
+    last_idx = len(snippet_lines) - 1
+    for idx in range(last_idx, anchor_offset, -1):
         stripped = snippet_lines[idx].strip()
         if len(stripped) >= 6 and stripped[:80] != anchor_text:
-            return stripped[:80]
-    return ""
+            return stripped[:80], last_idx - idx
+    return "", 0
 
 
 def build_pointer(
@@ -100,19 +99,26 @@ def build_pointer(
     anchor_offset = 0
 
     if not inferred_anchor:
+        fallback_anchor = ""
+        fallback_offset = 0
         for offset, ln in enumerate(snippet_lines):
             stripped = ln.strip()
-            if stripped:
-                inferred_anchor = stripped[:80]
-                anchor_offset = offset
+            if not stripped:
+                continue
+            if not fallback_anchor:
+                fallback_anchor, fallback_offset = stripped[:80], offset
+            if len(stripped) >= 6:
+                inferred_anchor, anchor_offset = stripped[:80], offset
                 break
+        if not inferred_anchor:
+            inferred_anchor, anchor_offset = fallback_anchor, fallback_offset
     else:
         for offset, ln in enumerate(snippet_lines):
             if clean_custom in ln:
                 anchor_offset = offset
                 break
 
-    tail_anchor = _extract_tail_anchor(snippet_lines, anchor_offset, inferred_anchor)
+    tail_anchor, tail_offset = _extract_tail_anchor(snippet_lines, anchor_offset, inferred_anchor)
 
     return PointerRecord(
         memory_id=memory_id,
@@ -123,6 +129,7 @@ def build_pointer(
         anchor_text=inferred_anchor,
         anchor_offset=anchor_offset,
         tail_anchor=tail_anchor,
+        tail_offset=tail_offset,
         snippet_hash=compute_snippet_hash(snippet),
     )
 
@@ -130,8 +137,8 @@ def build_pointer(
 def _find_best_relocation(
     lines: list[str],
     pointer: PointerRecord,
-) -> tuple[int, int, str, int, str] | None:
-    """使用首尾锚点预过滤与伸缩重定位，返回 (start, end, hash, new_offset, new_tail)。"""
+) -> tuple[int, int, str, int, str, int] | None:
+    """使用首尾锚点预过滤与伸缩重定位，返回 (start, end, hash, new_offset, new_tail, new_tail_offset)。"""
     total = len(lines)
     span = max(1, pointer.end_line - pointer.start_line + 1)
     if total == 0:
@@ -187,8 +194,12 @@ def _find_best_relocation(
             if anchor and anchor not in seg[offset]:
                 offsets = [i for i, ln in enumerate(seg) if anchor in ln]
                 offset = min(offsets, key=lambda i: abs(i - offset), default=offset)
-            new_tail = _extract_tail_anchor(seg, offset, anchor)
-            return best[0], best[1], pointer.snippet_hash, offset, new_tail
+            new_tail, new_tail_offset = _extract_tail_anchor(seg, offset, anchor)
+            return best[0], best[1], pointer.snippet_hash, offset, new_tail, new_tail_offset
+
+    # 旧指针缺少尾偏移时，只有原指纹能确认片段边界。
+    if pointer.tail_offset is None:
+        return None
 
     # 阶段 1.5：段落内部增删导致指纹改变时，利用唯一首锚点 + 尾锚点执行伸缩自愈
     if len(anchor) >= 6 and len(tail_anchor) >= 6 and tail_anchor != anchor:
@@ -202,13 +213,17 @@ def _find_best_relocation(
                 if tail_anchor in lines[ln_no - 1].strip()
             ]
             if len(exact_tails) == 1:
-                new_end = exact_tails[0]
+                new_end = min(total, exact_tails[0] + max(0, pointer.tail_offset))
                 target_start = max(1, anchor_line - max(0, pointer.anchor_offset))
                 if new_end >= target_start:
                     new_offset = max(0, anchor_line - target_start)
                     seg = lines[target_start - 1 : new_end]
-                    new_tail = _extract_tail_anchor(seg, new_offset, anchor) or tail_anchor
-                    return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail
+                    extracted_tail, extracted_tail_offset = _extract_tail_anchor(seg, new_offset, anchor)
+                    new_tail = extracted_tail or tail_anchor
+                    new_tail_offset = (
+                        extracted_tail_offset if extracted_tail else max(0, new_end - exact_tails[0])
+                    )
+                    return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail, new_tail_offset
 
     # 阶段 2：基于首锚点文本的多级剪枝匹配（防极短行误命中、同名重复章节保持未校验防篡改）
     if len(anchor) < 6:
@@ -253,8 +268,8 @@ def _find_best_relocation(
     new_end = min(total, target_start + span - 1)
     new_offset = max(0, matched_anchor_line - target_start)
     seg = lines[target_start - 1 : new_end]
-    new_tail = _extract_tail_anchor(seg, new_offset, anchor)
-    return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail
+    new_tail, new_tail_offset = _extract_tail_anchor(seg, new_offset, anchor)
+    return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail, new_tail_offset
 
 
 def read_pointer(
@@ -267,7 +282,7 @@ def read_pointer(
     defer_write: bool = False,
     max_lines: int = 200,
     max_chars: int = 12000,
-) -> tuple[HydratedSnippet, tuple[int, int, str, int, str] | None] | HydratedSnippet:
+) -> tuple[HydratedSnippet, tuple[int, int, str, int, str, int] | None] | HydratedSnippet:
     """读取指针原文内容并在偏移时自动自愈，同时对超大上下文实施行数/字符数硬截断保护。"""
     snippet_res, pending_update = _read_pointer_impl(
         db,
@@ -295,7 +310,7 @@ def _read_pointer_impl(
     cached_lines: list[str] | None = None,
     max_lines: int = 200,
     max_chars: int = 12000,
-) -> tuple[HydratedSnippet, tuple[int, int, str, int, str] | None]:
+) -> tuple[HydratedSnippet, tuple[int, int, str, int, str, int] | None]:
     if pointer.source_type != "file":
         return (
             HydratedSnippet(
@@ -354,7 +369,7 @@ def _read_pointer_impl(
     eff_end = pointer.end_line
     healed = False
     status_note = "ok"
-    pending_update: tuple[int, int, str, int, str] | None = None
+    pending_update: tuple[int, int, str, int, str, int] | None = None
 
     in_bounds = 1 <= eff_start <= eff_end <= total
     current_snippet = "\n".join(lines[eff_start - 1 : eff_end]) if in_bounds else ""
@@ -370,23 +385,27 @@ def _read_pointer_impl(
     if not hash_matches:
         relocated = _find_best_relocation(lines, pointer)
         if relocated is not None:
-            eff_start, eff_end, new_hash, new_offset, new_tail = relocated
-            pending_update = (eff_start, eff_end, new_hash, new_offset, new_tail)
-            if not defer_write:
-                db.update_pointer_location(
-                    pointer.id,
-                    eff_start,
-                    eff_end,
-                    new_hash,
-                    anchor_offset=new_offset,
-                    tail_anchor=new_tail,
-                )
+            eff_start, eff_end, new_hash, new_offset, new_tail, new_tail_offset = relocated
+            pending_update = (eff_start, eff_end, new_hash, new_offset, new_tail, new_tail_offset)
             healed = True
             status_note = f"relocated: {pointer.start_line}-{pointer.end_line} -> {eff_start}-{eff_end}"
         else:
             eff_start = max(1, min(eff_start, total))
             eff_end = max(eff_start, min(eff_end, total))
             status_note = "drifted_unverified"
+    elif pointer.snippet_hash:
+        # 旧库缺少尾偏移时，只从已通过原指纹校验的范围重新提取。
+        offset = max(0, min(pointer.anchor_offset, eff_end - eff_start))
+        tail, tail_offset = _extract_tail_anchor(lines[eff_start - 1 : eff_end], offset, pointer.anchor_text)
+        if (offset, tail, tail_offset) != (pointer.anchor_offset, pointer.tail_anchor, pointer.tail_offset):
+            pending_update = (eff_start, eff_end, pointer.snippet_hash, offset, tail, tail_offset)
+
+    if pending_update is not None and not defer_write and not db.read_only:
+        start, end, snippet_hash, offset, tail, tail_offset = pending_update
+        db.update_pointer_location(
+            pointer.id, start, end, snippet_hash, anchor_offset=offset, tail_anchor=tail,
+            tail_offset=tail_offset, expected=pointer,
+        )
 
     safe_max_lines = max(1, max_lines)
     safe_max_chars = max(1, max_chars)

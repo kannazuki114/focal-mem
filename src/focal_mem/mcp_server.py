@@ -36,7 +36,13 @@ from focal_mem.workspace import (
 )
 
 _TOOL_ERRORS = (ValueError, OSError, RuntimeError, sqlite3.Error)
-WorkspacePath = Annotated[str, Field(description="当前项目绝对根目录。全局动态模式必填，固定模式可省略。")]
+_WORKSPACE_DESC = "当前项目绝对根目录。全局动态模式必填，固定模式可省略。"
+
+
+def _workspace_field(*, required: bool) -> Any:
+    if required:
+        return Field(min_length=1, description=_WORKSPACE_DESC)
+    return Field(default="", description=_WORKSPACE_DESC)
 
 
 def resolve_workspace_paths(
@@ -390,7 +396,6 @@ def create_mcp_server(
     resolved_routing = (
         workspace_routing if workspace_routing is not None else _env_flag("FOCAL_MEM_WORKSPACE_ROUTING")
     )
-    workspace_default = Field(min_length=1) if resolved_routing else ""
     resolved_allow = (
         allow_outside_paths
         if allow_outside_paths is not None
@@ -464,7 +469,7 @@ def create_mcp_server(
         task_hint: str = "",
         l2_limit: Annotated[int, Field(ge=0, le=50)] = 8,
         max_chars: Annotated[int, Field(ge=500, le=32000)] = 8000,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """开局对焦：获取 L1 核心铁律、未解决冲突警报、相关 L2 摘要卡及已废止禁区列表（目标缺库时只读返回空结构）。"""
         try:
@@ -492,7 +497,7 @@ def create_mcp_server(
         depth: Annotated[int, Field(ge=0, le=2)] = 1,
         include_superseded: bool = False,
         limit: Annotated[int, Field(ge=1, le=50)] = 8,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """因果图谱检索：仅返回节点精简摘要与原文指针，默认隔离已被废止的旧方案。"""
         try:
@@ -524,7 +529,7 @@ def create_mcp_server(
         context_lines: Annotated[int, Field(ge=0, le=50)] = 5,
         max_lines: Annotated[int, Field(ge=1, le=500)] = 200,
         max_chars: Annotated[int, Field(ge=1, le=32000)] = 12000,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """按原文指针拉回高清片段（支持行号漂移与伸缩自愈、单次输出上限防护），并刷新对应记忆活跃热度。"""
         try:
@@ -556,7 +561,7 @@ def create_mcp_server(
         parent_id: str | None = None,
         relation: Literal["causes", "depends_on", "supersedes", "contradicts", "related_to"] = "related_to",
         rationale: str = "",
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """写入新记忆节点（支持挂接原文指针与因果边，首次写入时自动在项目目录懒建 .focal/focal.db）。"""
         try:
@@ -589,7 +594,7 @@ def create_mcp_server(
         file_path: str | None = None,
         start_line: Annotated[int | None, Field(ge=1)] = None,
         end_line: Annotated[int | None, Field(ge=1)] = None,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """主动遗忘阀：废止过时/错误的旧方案并建立因果替代链，立即将其踢出默认检索。"""
         try:
@@ -615,7 +620,7 @@ def create_mcp_server(
     def memory_resolve_conflict(
         conflict_id: str,
         action: Literal["resolved", "dismissed"] = "resolved",
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """处理或关闭一条核心铁律冲突告警（action: resolved | dismissed）。"""
         if action not in {"resolved", "dismissed"}:
@@ -638,7 +643,7 @@ def create_mcp_server(
     def dream_consolidate(
         project_id: str = "default",
         max_tasks: Annotated[int, Field(ge=1, le=50)] = 10,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """执行微睡眠整理周期（默认单批最多处理 10 个队列任务防超时）：合并重复记忆、衰减降级并修复漂移指针。"""
         try:
@@ -654,7 +659,7 @@ def create_mcp_server(
     @mcp.tool(structured_output=False)
     def memory_pin(
         memory_id: str,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """将已有记忆升级并钉死到 L1_PINNED 核心铁律层（自动检查与其他 L1 铁律冲突）。"""
         try:
@@ -672,7 +677,7 @@ def create_mcp_server(
     def memory_forget(
         memory_id: str,
         reason: str = "",
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """主动遗忘无效噪音或废弃记忆（移出默认召回并自动关闭关联残留冲突）。"""
         try:
@@ -693,7 +698,7 @@ def create_mcp_server(
         project_id: str = "default",
         run_immediately: bool = False,
         max_tasks: Annotated[int, Field(ge=1, le=50)] = 10,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """将原始观察文本或项目文件（自动按标题段落分块）投递至微睡眠整理队列。"""
         try:
@@ -717,7 +722,7 @@ def create_mcp_server(
         project_id: str = "default",
         task_hint: str = "",
         max_chars: Annotated[int, Field(ge=500, le=32000)] = 8000,
-        workspace_path: WorkspacePath = workspace_default,
+        workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """导出一份纯净的跨会话交接快照 Markdown，方便粘贴至任意 AI 界面继续工作。"""
         try:

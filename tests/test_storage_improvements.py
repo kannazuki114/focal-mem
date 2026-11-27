@@ -54,7 +54,7 @@ def test_v2_pointer_reads_then_upgrades_idempotently(tmp_path: Path, keep_tail_c
 
     writer = FocalDatabase(path, create_if_missing=False)
     with writer.connect(read_only=True) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         tail_columns = [row for row in conn.execute("PRAGMA table_info(pointers)") if row["name"] == "tail_anchor"]
         assert len(tail_columns) == 1
         assert tail_columns[0]["notnull"] == 1
@@ -86,7 +86,7 @@ def test_legacy_copy_migrates_pointer_tail_when_present(
     reader = FocalDatabase(workspace / ".focal" / "focal.db", create_if_missing=False, read_only=True)
     assert reader.get_pointer(pointer.id) == pointer.model_copy(update={"tail_anchor": expected_tail})
     with reader.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert source.db_path.read_bytes() == source_bytes
 
 

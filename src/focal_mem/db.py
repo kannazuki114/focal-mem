@@ -34,7 +34,7 @@ from focal_mem.workspace import assert_storage_path_safe
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _UNSET: Any = object()
 _SQL_CHUNK_SIZE = 400
 _QUERY_SPLIT_RE = re.compile(r"[\s,，。、；;：:|/]+")
@@ -131,15 +131,40 @@ class FocalDatabase:
         self.read_only = read_only
         self._fts_tokenizer = "trigram"
         self.file_identity = get_file_identity(self.db_path)
+        if self.file_identity is None and (self.db_path.exists() or self.db_path.is_symlink()):
+            # 检查路径类型期间，另一连接可能刚发布完整的新库。
+            self.file_identity = get_file_identity(self.db_path)
+            if self.file_identity is None:
+                raise ValueError(f"记忆库路径不是普通文件: {self.db_path}")
         if self.file_identity is not None:
             self._open_existing_schema()
-        elif self.db_path.exists() or self.db_path.is_symlink():
-            raise ValueError(f"记忆库路径不是普通文件: {self.db_path}")
         elif create_if_missing:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._init_schema()
+            self._create_new_database()
         else:
             raise FileNotFoundError(f"记忆库文件不存在: {self.db_path}")
+
+    def _create_new_database(self) -> None:
+        """在目标卷完成建表后原子发布。并发落败时打开已发布的库。"""
+        target = self.db_path
+        owned_identity = None
+        with staged_database_path(target.parent, target) as stage_path:
+            self.db_path = stage_path
+            try:
+                self._init_schema()
+                try:
+                    publish_staged_database(self, target.parent, target)
+                except FileExistsError:
+                    pass
+                else:
+                    owned_identity = self.file_identity
+            finally:
+                self.db_path = target
+                self.file_identity = owned_identity
+        if owned_identity is None:
+            self.file_identity = get_file_identity(target)
+            self._open_existing_schema()
+        else:
+            self.verify_file_identity()
 
     def verify_file_identity(self) -> None:
         """拒绝在文件被删除或替换后继续使用绑定到旧库的对象。"""
@@ -154,7 +179,13 @@ class FocalDatabase:
         return f"{self.db_path.as_uri()}?mode={mode}"
 
     @contextmanager
-    def connect(self, *, immediate: bool = False, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+    def connect(
+        self,
+        *,
+        immediate: bool = False,
+        read_only: bool = False,
+        enable_wal: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
         """获取启用了 WAL 参数与外键约束的数据库连接；支持纯只读 URI 打开以防止意外建库。"""
         read_only = read_only or self.read_only
         if read_only and immediate:
@@ -180,6 +211,9 @@ class FocalDatabase:
             if not read_only:
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA temp_store=MEMORY;")
+                if enable_wal:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA wal_autocheckpoint=1000;")
                 if immediate:
                     conn.execute("BEGIN IMMEDIATE;")
             self.verify_file_identity()
@@ -254,12 +288,7 @@ class FocalDatabase:
             self._init_schema()
 
     def _init_schema(self) -> None:
-        """在原子写事务中初始化并幂等升级核心表结构、索引与 FTS5 全文检索索引。"""
-        # WAL 模式属于库级持久属性，建库初期一次性开启（无需在每次业务建连时重复调用）
-        with self.connect(immediate=False) as init_conn:
-            init_conn.execute("PRAGMA journal_mode=WAL;")
-            init_conn.execute("PRAGMA wal_autocheckpoint=1000;")
-
+        """在单次连接与原子写事务中初始化并幂等升级核心表结构、索引与 FTS5 检索索引。"""
         ddl_statements = [
             """
             CREATE TABLE IF NOT EXISTS memories (
@@ -311,6 +340,7 @@ class FocalDatabase:
                 anchor_text TEXT NOT NULL DEFAULT '',
                 anchor_offset INTEGER NOT NULL DEFAULT 0,
                 tail_anchor TEXT NOT NULL DEFAULT '',
+                tail_offset INTEGER DEFAULT 0,
                 snippet_hash TEXT NOT NULL DEFAULT '',
                 verified_at TEXT NOT NULL,
                 FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
@@ -352,7 +382,8 @@ class FocalDatabase:
             "CREATE INDEX IF NOT EXISTS idx_dream_queue_claim ON dream_queue (project_id, status, created_at ASC);",
         ]
 
-        with self.connect(immediate=True) as conn:
+        # WAL 切换必须发生在写事务之前。新库在事务提交后才发布。
+        with self.connect(immediate=True, enable_wal=True) as conn:
             for stmt in ddl_statements:
                 conn.execute(stmt)
 
@@ -363,6 +394,9 @@ class FocalDatabase:
                     conn.execute("ALTER TABLE pointers ADD COLUMN anchor_offset INTEGER NOT NULL DEFAULT 0;")
                 if "tail_anchor" not in ptr_cols:
                     conn.execute("ALTER TABLE pointers ADD COLUMN tail_anchor TEXT NOT NULL DEFAULT '';")
+                if "tail_offset" not in ptr_cols:
+                    conn.execute("ALTER TABLE pointers ADD COLUMN tail_offset INTEGER DEFAULT 0;")
+                    conn.execute("UPDATE pointers SET tail_offset = NULL;")
 
                 dq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dream_queue);").fetchall()}
                 if "attempts" not in dq_cols:
@@ -502,6 +536,7 @@ class FocalDatabase:
             anchor_text=row["anchor_text"],
             anchor_offset=int(row["anchor_offset"]) if "anchor_offset" in row.keys() else 0,
             tail_anchor=row["tail_anchor"] if "tail_anchor" in row.keys() else "",
+            tail_offset=row["tail_offset"] if "tail_offset" in row.keys() else None,
             snippet_hash=row["snippet_hash"],
             verified_at=row["verified_at"],
         )
@@ -636,8 +671,8 @@ class FocalDatabase:
                     """
                     INSERT INTO pointers (
                         id, memory_id, source_type, uri, start_line, end_line,
-                        anchor_text, anchor_offset, tail_anchor, snippet_hash, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        anchor_text, anchor_offset, tail_anchor, tail_offset, snippet_hash, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         ptr.id,
@@ -649,6 +684,7 @@ class FocalDatabase:
                         ptr.anchor_text,
                         ptr.anchor_offset,
                         ptr.tail_anchor,
+                        ptr.tail_offset,
                         ptr.snippet_hash,
                         ptr.verified_at,
                     ),
@@ -728,6 +764,61 @@ class FocalDatabase:
             ids = [r["id"] for r in rows]
             ptr_map = self._fetch_pointers_map(c, ids)
             return [self._row_to_memory(r, ptr_map.get(r["id"], [])) for r in rows]
+
+    def get_project_status(
+        self,
+        project_id: str = "default",
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """在统一只读快照内按状态和层级精确聚合统计项目信息，不受字符预算截断影响。"""
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
+            if not c.in_transaction:
+                c.execute("BEGIN DEFERRED;")
+            mem_row = c.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'active' AND tier = 'L1_PINNED' THEN 1 ELSE 0 END) AS l1_pinned,
+                    SUM(CASE WHEN status = 'active' AND tier = 'L2_GIST' THEN 1 ELSE 0 END) AS l2_gist,
+                    SUM(CASE WHEN status = 'active' AND tier = 'L3_ARCHIVE' THEN 1 ELSE 0 END) AS l3_archive,
+                    SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END) AS superseded_guardrails
+                FROM memories
+                WHERE project_id = ?;
+                """,
+                (project_id,),
+            ).fetchone()
+            open_conflict_cnt = int(
+                c.execute(
+                    "SELECT COUNT(*) FROM conflicts WHERE project_id = ? AND status = 'open';",
+                    (project_id,),
+                ).fetchone()[0]
+            )
+            pending_dream_cnt = int(
+                c.execute(
+                    "SELECT COUNT(*) FROM dream_queue WHERE project_id = ? AND status = 'pending';",
+                    (project_id,),
+                ).fetchone()[0]
+            )
+            open_conflicts = [
+                c_rec.model_dump()
+                for c_rec in self.list_open_conflicts(project_id=project_id, limit=50, conn=c)
+            ]
+            l1_rows = c.execute(
+                "SELECT title FROM memories WHERE project_id = ? AND tier = 'L1_PINNED' AND status = 'active' ORDER BY surprise_score DESC, updated_at DESC LIMIT 100;",
+                (project_id,),
+            ).fetchall()
+            return {
+                "counts": {
+                    "l1_pinned": int(mem_row["l1_pinned"] or 0),
+                    "l2_gist": int(mem_row["l2_gist"] or 0),
+                    "l3_archive": int(mem_row["l3_archive"] or 0),
+                    "superseded_guardrails": int(mem_row["superseded_guardrails"] or 0),
+                    "open_conflicts": open_conflict_cnt,
+                    "pending_dream_tasks": pending_dream_cnt,
+                },
+                "open_conflicts": open_conflicts,
+                "l1_titles": [r["title"] for r in l1_rows],
+            }
 
     def update_memory(
         self,
@@ -867,8 +958,8 @@ class FocalDatabase:
                 """
                 INSERT INTO pointers (
                     id, memory_id, source_type, uri, start_line, end_line,
-                    anchor_text, anchor_offset, tail_anchor, snippet_hash, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    anchor_text, anchor_offset, tail_anchor, tail_offset, snippet_hash, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     pointer.id,
@@ -880,6 +971,7 @@ class FocalDatabase:
                     pointer.anchor_text,
                     pointer.anchor_offset,
                     pointer.tail_anchor,
+                    pointer.tail_offset,
                     pointer.snippet_hash,
                     pointer.verified_at,
                 ),
@@ -946,6 +1038,8 @@ class FocalDatabase:
         *,
         anchor_offset: int | None = None,
         tail_anchor: str | None = None,
+        tail_offset: int | None = None,
+        expected: PointerRecord | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
         """在自愈重定位成功后更新指针位置、首尾锚点偏移与校验和。"""
@@ -957,9 +1051,14 @@ class FocalDatabase:
         if tail_anchor is not None:
             set_parts.append("tail_anchor = ?")
             params.append(tail_anchor)
+        if tail_offset is not None:
+            set_parts.append("tail_offset = ?")
+            params.append(tail_offset)
         params.append(pointer_id)
 
         with self._use_conn(conn, immediate=True) as c:
+            if expected is not None and self.get_pointer(pointer_id, conn=c) != expected:
+                return False
             cur = c.execute(f"UPDATE pointers SET {', '.join(set_parts)} WHERE id = ?;", params)
             return cur.rowcount > 0
 
@@ -1079,16 +1178,23 @@ class FocalDatabase:
         self,
         project_id: str = "default",
         *,
-        limit: int = 100,
+        limit: int | None = 100,
+        memory_id: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> list[ConflictRecord]:
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             return []
+        sql = "SELECT * FROM conflicts WHERE project_id = ? AND status = 'open'"
+        params: list[object] = [project_id]
+        if memory_id is not None:
+            sql += " AND (pinned_memory_id = ? OR candidate_memory_id = ?)"
+            params.extend((memory_id, memory_id))
+        sql += " ORDER BY created_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._use_conn(conn, immediate=False, read_only=True) as c:
-            rows = c.execute(
-                "SELECT * FROM conflicts WHERE project_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT ?;",
-                (project_id, limit),
-            ).fetchall()
+            rows = c.execute(sql, params).fetchall()
             return [self._row_to_conflict(r) for r in rows]
 
     def resolve_conflict(
@@ -1123,6 +1229,67 @@ class FocalDatabase:
                 (status.value, utc_now_iso(), memory_id, memory_id),
             )
             return cur.rowcount
+
+    def redirect_conflicts(
+        self,
+        old_memory_id: str,
+        new_memory_id: str,
+        *,
+        project_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        """合并重复记忆时迁移旧节点上的未决冲突至保留节点（已存在同对或自冲突时关闭）。"""
+        if old_memory_id == new_memory_id:
+            return 0
+        now = utc_now_iso()
+        moved = 0
+        with self._use_conn(conn, immediate=True) as c:
+            rows = c.execute(
+                """
+                SELECT id, pinned_memory_id, candidate_memory_id
+                FROM conflicts
+                WHERE project_id = ? AND status = 'open'
+                  AND (candidate_memory_id = ? OR pinned_memory_id = ?);
+                """,
+                (project_id, old_memory_id, old_memory_id),
+            ).fetchall()
+            for r in rows:
+                if r["pinned_memory_id"] == old_memory_id or r["pinned_memory_id"] == new_memory_id:
+                    c.execute(
+                        "UPDATE conflicts SET status = ?, resolved_at = ? WHERE id = ?;",
+                        (ConflictStatus.DISMISSED.value, now, r["id"]),
+                    )
+                    continue
+                dup = c.execute(
+                    """
+                    SELECT 1 FROM conflicts
+                    WHERE project_id = ? AND status = 'open' AND id != ?
+                      AND (
+                        (pinned_memory_id = ? AND candidate_memory_id = ?)
+                        OR (pinned_memory_id = ? AND candidate_memory_id = ?)
+                      );
+                    """,
+                    (
+                        project_id,
+                        r["id"],
+                        r["pinned_memory_id"],
+                        new_memory_id,
+                        new_memory_id,
+                        r["pinned_memory_id"],
+                    ),
+                ).fetchone()
+                if dup:
+                    c.execute(
+                        "UPDATE conflicts SET status = ?, resolved_at = ? WHERE id = ?;",
+                        (ConflictStatus.DISMISSED.value, now, r["id"]),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE conflicts SET candidate_memory_id = ? WHERE id = ?;",
+                        (new_memory_id, r["id"]),
+                    )
+                    moved += 1
+        return moved
 
     def enqueue_dream_task(
         self,
@@ -1351,12 +1518,12 @@ class FocalDatabase:
                 for tok in tokens:
                     pat = f"%{_escape_like(tok)}%"
                     or_clauses.append(
-                        "(m.title LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR m.tags LIKE ? ESCAPE '\\')"
+                        "(m.title LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR f.tags LIKE ? ESCAPE '\\')"
                     )
                     or_params.extend([pat, pat, pat])
                     score_parts.append(
                         "(CASE WHEN m.title LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END "
-                        "+ CASE WHEN m.tags LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END "
+                        "+ CASE WHEN f.tags LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END "
                         "+ CASE WHEN m.content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)"
                     )
                     score_params.extend([pat, pat, pat])
@@ -1370,6 +1537,7 @@ class FocalDatabase:
                 like_sql = f"""
                     SELECT m.id
                     FROM memories m
+                    LEFT JOIN memories_fts f ON f.rowid = m.rowid AND f.memory_id = m.id
                     WHERE m.project_id = ?
                       AND m.status IN ({status_placeholders})
                       {tier_clause}

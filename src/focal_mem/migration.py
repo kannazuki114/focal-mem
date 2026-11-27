@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -93,10 +94,10 @@ def list_legacy_projects(legacy_db_path: str | Path) -> list[dict[str, Any]]:
 def _rebase_pointer_uri(
     raw_uri: str,
     target_ws: Path,
-    legacy_base_dir: Path,
+    legacy_base_dir: Path | None,
 ) -> tuple[str, bool]:
-    """尝试将旧指针 URI 归并成相对于目标工作区的规范相对路径；无法验证归属时保留并标为外部/待核查。"""
-    actual = resolve_uri(raw_uri, legacy_base_dir, allow_outside_base=True)
+    """按已声明的旧根目录解析相对 URI。缺少旧根目录时以目标工作区为根。"""
+    actual = resolve_uri(raw_uri, legacy_base_dir or target_ws, allow_outside_base=True)
     if is_same_or_within(actual, target_ws):
         return actual.relative_to(target_ws).as_posix(), True
     return str(actual), False
@@ -122,11 +123,7 @@ def migrate_legacy_project(
         raise FileExistsError(f"目标项目记忆库已存在，为防意外覆盖已拒绝迁移: {target_db}")
 
     src_db = FocalDatabase(src_db_path, create_if_missing=False, read_only=True)
-    resolved_legacy_base = (
-        Path(legacy_base_dir).resolve()
-        if legacy_base_dir
-        else src_db_path.resolve().parent.parent
-    )
+    resolved_legacy_base = Path(legacy_base_dir).resolve() if legacy_base_dir else None
 
     with src_db.connect(read_only=True) as conn:
         conn.execute("BEGIN;")
@@ -163,7 +160,11 @@ def migrate_legacy_project(
         raise ValueError(f"在旧库 {src_db_path} 中未找到项目 '{legacy_project_id}' 的任何记录")
 
     mem_id_set = set(mem_ids)
-    edges = [e for e in edges if e["from_id"] in mem_id_set and e["to_id"] in mem_id_set]
+    edges = [
+        e
+        for e in edges
+        if e["from_id"] in mem_id_set and e["to_id"] in mem_id_set and e["from_id"] != e["to_id"]
+    ]
     conflicts = [c for c in conflicts if c["pinned_memory_id"] in mem_id_set]
     rebased_pointers = 0
     unowned_pointers: list[dict[str, str]] = []
@@ -212,8 +213,8 @@ def migrate_legacy_project(
                     """
                     INSERT INTO pointers (
                         id, memory_id, source_type, uri, start_line, end_line,
-                        anchor_text, anchor_offset, tail_anchor, snippet_hash, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        anchor_text, anchor_offset, tail_anchor, tail_offset, snippet_hash, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         p["id"],
@@ -225,6 +226,7 @@ def migrate_legacy_project(
                         p["anchor_text"],
                         p["anchor_offset"] if "anchor_offset" in p.keys() else 0,
                         p["tail_anchor"] if "tail_anchor" in p.keys() else "",
+                        p["tail_offset"] if "tail_offset" in p.keys() else None,
                         p["snippet_hash"],
                         p["verified_at"],
                     ),
@@ -270,6 +272,22 @@ def migrate_legacy_project(
                 )
 
             for dq in dream_tasks:
+                payload_json = dq["payload_json"]
+                try:
+                    payload_obj = json.loads(payload_json)
+                except json.JSONDecodeError:
+                    payload_obj = None
+                if (
+                    isinstance(payload_obj, dict)
+                    and isinstance(payload_obj.get("source_uri"), str)
+                    and payload_obj["source_uri"].strip()
+                ):
+                    rebased_src, _ = _rebase_pointer_uri(
+                        payload_obj["source_uri"], ws_dir, resolved_legacy_base
+                    )
+                    if rebased_src != payload_obj["source_uri"]:
+                        payload_obj["source_uri"] = rebased_src
+                        payload_json = json.dumps(payload_obj, ensure_ascii=False)
                 tx.execute(
                     """
                     INSERT INTO dream_queue (
@@ -281,7 +299,7 @@ def migrate_legacy_project(
                         dq["id"],
                         target_project_id,
                         dq["event_type"],
-                        dq["payload_json"],
+                        payload_json,
                         dq["status"],
                         dq["attempts"] if "attempts" in dq.keys() else 0,
                         dq["claimed_at"] if "claimed_at" in dq.keys() else None,
