@@ -229,7 +229,7 @@ def test_fts_weights_mcp_annotations_and_wrapper_escaping(tmp_path: Path) -> Non
     hyd_tool = next(t for t in tools if t.name == "pointer_hydrate")
     assert hyd_tool.annotations is not None and hyd_tool.annotations.read_only_hint is False
 
-    # 3. 检查 Windows %VAR% 批处理 %% 转义与 POSIX .sh 严格 LF 换行
+    # 3. 检查 Windows %VAR% 路径与中文路径完全隔离出批处理文件并正确保存在 hook_config.json，且 .sh 为严格 LF 换行
     plugin_dir = tmp_path / "plugin"
     plugin_dir.mkdir()
     _create_hook_wrappers(
@@ -239,8 +239,11 @@ def test_fts_weights_mcp_annotations_and_wrapper_escaping(tmp_path: Path) -> Non
         portable=False,
     )
     bat_text = (plugin_dir / "run_hook.bat").read_text(encoding="utf-8")
-    assert "%%FOCAL_ENV%%" in bat_text
+    assert "%FOCAL_ENV%" not in bat_text
     assert "%~1" in bat_text
+
+    hook_cfg = json.loads((plugin_dir / "hook_config.json").read_text(encoding="utf-8"))
+    assert hook_cfg["workspace"] == r"C:\ws\%FOCAL_ENV%\proj"
 
     sh_bytes = (plugin_dir / "run_hook.sh").read_bytes()
     assert b"\r\n" not in sh_bytes

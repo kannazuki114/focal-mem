@@ -101,8 +101,52 @@ def _escape_bat_literal(val: str) -> str:
     return val.replace("%", "%%")
 
 
+_HOOK_RUNNER_PY = '''"""Cross-platform FocalMem hook runner (isolates arbitrary UTF-8/% paths from cmd.exe)."""
+
+import json
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("{}")
+        return 0
+    event = sys.argv[1]
+    here = Path(__file__).resolve().parent
+    cfg = json.loads((here / "hook_config.json").read_text(encoding="utf-8"))
+    for p in reversed(cfg.get("sys_paths", [])):
+        if p and p not in sys.path:
+            sys.path.insert(0, p)
+
+    from focal_mem.cli import main as focal_main
+
+    ws = cfg["workspace"]
+    db = cfg["db"]
+    if cfg.get("portable"):
+        ws = str((here / "../../..").resolve())
+        db_p = Path(db)
+        if not db_p.is_absolute():
+            db = str((Path(ws) / db_p).resolve())
+    return focal_main(["--workspace", ws, "--db", db, "hook", event])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _resolve_ascii_python() -> str:
+    """优先返回纯 ASCII 的基础 Python 解释器路径，防止 cmd.exe 按系统代码页解析 .bat 乱码。"""
+    candidates = [getattr(sys, "_base_executable", ""), sys.executable]
+    for cand in candidates:
+        if cand and cand.isascii() and Path(cand).exists():
+            return cand
+    return sys.executable
+
+
 def _create_hook_wrappers(plugin_dir: Path, workspace_dir: Path, db_path: Path, *, portable: bool) -> list[Path]:
-    """生成平台独立启动脚本，避免 cmd /c 多引号剥离、%VAR% 展开及 CRLF 破坏 POSIX shebang。"""
+    """生成平台独立启动脚本与 JSON 配置，彻底隔离 cmd.exe 引号剥离、%VAR% 展开及编码代码页问题。"""
     ws_arg = "../../.." if portable else str(workspace_dir)
     if portable:
         try:
@@ -110,12 +154,40 @@ def _create_hook_wrappers(plugin_dir: Path, workspace_dir: Path, db_path: Path, 
         except ValueError:
             db_arg = ".focal/focal.db"
         py_cmd = "python"
+        sys_paths: list[str] = []
     else:
         db_arg = str(db_path)
-        py_cmd = sys.executable
+        py_cmd = _resolve_ascii_python()
+        pkg_root = str(Path(__file__).resolve().parents[2])
+        venv_site = str(Path(sys.prefix) / "Lib" / "site-packages")
+        posix_site = str(Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages")
+        sys_paths = [p for p in (pkg_root, venv_site, posix_site) if Path(p).exists()]
 
     created: list[Path] = []
-    # 1. Windows .bat 脚本（对传入的路径与参数转义 % 为 %% ，同时保留 %~dp0 和 %~1）
+    # 0. 纯 ASCII JSON 编码的配置文件与轻量 Python 引导脚本（安全承载任意中文/%/空格路径）
+    cfg_path = plugin_dir / "hook_config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "portable": portable,
+                "workspace": ws_arg,
+                "db": db_arg,
+                "sys_paths": sys_paths,
+            },
+            ensure_ascii=True,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    created.append(cfg_path)
+
+    runner_path = plugin_dir / "run_hook.py"
+    runner_path.write_text(_HOOK_RUNNER_PY, encoding="utf-8", newline="\n")
+    created.append(runner_path)
+
+    # 1. Windows .bat 脚本（路径参数已放入 hook_config.json，自身保持纯 ASCII 并转义 %）
     bat_path = plugin_dir / "run_hook.bat"
     if portable:
         bat_content = (
@@ -127,7 +199,7 @@ def _create_hook_wrappers(plugin_dir: Path, workspace_dir: Path, db_path: Path, 
     else:
         bat_content = (
             "@echo off\r\n"
-            f"\"{_escape_bat_literal(py_cmd)}\" -m focal_mem --workspace \"{_escape_bat_literal(ws_arg)}\" --db \"{_escape_bat_literal(db_arg)}\" hook %~1\r\n"
+            f"\"{_escape_bat_literal(py_cmd)}\" \"%~dp0run_hook.py\" %~1\r\n"
         )
     bat_path.write_text(bat_content, encoding="utf-8", newline="\n")
     created.append(bat_path)
@@ -143,7 +215,8 @@ def _create_hook_wrappers(plugin_dir: Path, workspace_dir: Path, db_path: Path, 
     else:
         sh_content = (
             "#!/usr/bin/env sh\n"
-            f"exec {shlex.quote(py_cmd)} -m focal_mem --workspace {shlex.quote(ws_arg)} --db {shlex.quote(db_arg)} hook \"$1\"\n"
+            "SCRIPT_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+            f"exec {shlex.quote(py_cmd)} \"$SCRIPT_DIR/run_hook.py\" \"$1\"\n"
         )
     sh_path.write_text(sh_content, encoding="utf-8", newline="\n")
     try:

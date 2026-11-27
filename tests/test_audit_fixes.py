@@ -26,7 +26,7 @@ from focal_mem.models import (
 
 @pytest.mark.skipif(os.name != "nt", reason="仅在 Windows cmd /c 环境下验证含空格/括号/中文路径 Hook 脚本")
 def test_windows_cmd_c_hook_with_spaces_parens_and_cjk_path(tmp_path: Path) -> None:
-    special_ws = tmp_path / "测试 工作区 (v1)"
+    special_ws = tmp_path / "新建文件夹 (4) 测试"
     special_ws.mkdir(parents=True)
 
     rc = main(["--workspace", str(special_ws), "init", "--client", "antigravity"])

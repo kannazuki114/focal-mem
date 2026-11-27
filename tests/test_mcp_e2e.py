@@ -95,3 +95,31 @@ def test_mcp_server_tools_resources_and_errors_e2e(tmp_path: Path) -> None:
             )
 
     asyncio.run(scenario())
+
+
+def test_mcp_allow_outside_paths_env_override(tmp_path: Path, monkeypatch) -> None:
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    outside_file = tmp_path / "external_lore.md"
+    outside_file.write_text("全局跨工作区设定行1\n", encoding="utf-8")
+
+    monkeypatch.setenv("FOCAL_MEM_ALLOW_OUTSIDE_PATHS", "1")
+    mcp = create_mcp_server(workspace_dir=str(ws_dir), db_path=str(ws_dir / "focal.db"))
+
+    async def scenario() -> None:
+        commit_res = await mcp.call_tool(
+            "memory_commit",
+            {
+                "title": "外部绝对路径设定",
+                "content": "验证全局模式可读取任意工作区绝对路径。",
+                "file_path": str(outside_file),
+                "start_line": 1,
+                "end_line": 1,
+            },
+        )
+        data = json.loads(_extract_result_text(commit_res))
+        ptr_id = data["memory"]["pointers"][0]["id"]
+        hyd_res = await mcp.call_tool("pointer_hydrate", {"pointer_id": ptr_id, "context_lines": 0})
+        assert "全局跨工作区设定行1" in _extract_result_text(hyd_res)
+
+    asyncio.run(scenario())

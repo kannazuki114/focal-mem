@@ -37,11 +37,16 @@ def create_mcp_server(
     *,
     workspace_dir: str | None = None,
     db_path: str | None = None,
-    allow_outside_paths: bool = False,
+    allow_outside_paths: bool | None = None,
 ) -> MCPServer:
     """构建并返回配置好严格 Schema、只读注解与异常转换的 MCPServer 实例。"""
     base_dir, resolved_db = resolve_workspace_paths(workspace_dir, db_path)
-    engine = FocalEngine(resolved_db, base_dir=base_dir, allow_outside_paths=allow_outside_paths)
+    resolved_allow = (
+        allow_outside_paths
+        if allow_outside_paths is not None
+        else (os.environ.get("FOCAL_MEM_ALLOW_OUTSIDE_PATHS", "").strip().lower() in {"1", "true", "yes"})
+    )
+    engine = FocalEngine(resolved_db, base_dir=base_dir, allow_outside_paths=resolved_allow)
     dreamer = FocalDreamer(engine)
 
     mcp = MCPServer(
@@ -232,7 +237,16 @@ def create_mcp_server(
     return mcp
 
 
-def run_stdio_server(workspace_dir: str | None = None, db_path: str | None = None) -> None:
+def run_stdio_server(
+    workspace_dir: str | None = None,
+    db_path: str | None = None,
+    *,
+    allow_outside_paths: bool | None = None,
+) -> None:
     """以标准 stdio 模式启动 FocalMem MCP Server。"""
-    server = create_mcp_server(workspace_dir=workspace_dir, db_path=db_path)
+    server = create_mcp_server(
+        workspace_dir=workspace_dir,
+        db_path=db_path,
+        allow_outside_paths=allow_outside_paths,
+    )
     server.run(transport="stdio")

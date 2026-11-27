@@ -211,7 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--snapshot", action="store_true", help="兼容参数：导出交接快照")
     p_exp.add_argument("--task", default="", help="可选当前任务聚焦提示")
 
-    sub.add_parser("mcp", parents=[parent], help="启动标准 stdio MCP Server")
+    p_mcp = sub.add_parser("mcp", parents=[parent], help="启动标准 stdio MCP Server")
+    p_mcp.add_argument(
+        "--allow-outside-paths",
+        action="store_true",
+        help="允许通过绝对路径读写工作区外的原文指针（供全局跨项目插件使用）",
+    )
 
     p_hook = sub.add_parser("hook", parents=[parent], help="处理客户端生命周期 Hook（从 stdin 读 JSON）")
     p_hook.add_argument("event", choices=["session-start", "stop"])
@@ -228,7 +233,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "mcp":
         from focal_mem.mcp_server import run_stdio_server
 
-        run_stdio_server(workspace_dir=args.workspace, db_path=args.db)
+        run_stdio_server(
+            workspace_dir=args.workspace,
+            db_path=args.db,
+            allow_outside_paths=True if args.allow_outside_paths else None,
+        )
         return 0
 
     try:
