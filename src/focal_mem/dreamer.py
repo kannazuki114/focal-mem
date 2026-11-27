@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from focal_mem import pointer
 from focal_mem.engine import FocalEngine
 from focal_mem.models import (
     ConflictRecord,
@@ -24,9 +26,12 @@ from focal_mem.models import (
     MemoryRecord,
     MemoryStatus,
     MemoryTier,
+    PointerRecord,
+    new_id,
     utc_now_iso,
 )
 from focal_mem.pointer import _read_lines, _read_pointer_impl, resolve_uri
+from focal_mem.workspace import is_same_or_within
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,127 @@ _NEGATION_TOKENS = (
 _HEURISTIC_ZH_KWS = ("必须", "禁止", "决定", "采用", "改为", "改成", "设定", "规则")
 _HEURISTIC_EN_RE = re.compile(r"\b(constraint|decision|must|never|forbid|always|avoid)\b", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
+
+
+def chunk_file_for_ingest(
+    target: Path,
+    base_dir: Path,
+    *,
+    max_chunk_lines: int = 80,
+    max_chunk_chars: int = 3200,
+) -> list[dict[str, Any]]:
+    """按标题与自然空行将长文件切分为局部语义块，避免生成全文件巨型指针。"""
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    nonblank_indices = [idx for idx, ln in enumerate(lines) if ln.strip()]
+    if not nonblank_indices:
+        raise ValueError(f"目标文件为空，未入队: {target}")
+
+    resolved_target = target.resolve()
+    resolved_base = base_dir.resolve()
+    if is_same_or_within(resolved_target, resolved_base):
+        source_uri = resolved_target.relative_to(resolved_base).as_posix()
+    else:
+        source_uri = str(resolved_target)
+
+    first_idx, last_idx = nonblank_indices[0], nonblank_indices[-1]
+    whole_text = "\n".join(lines[first_idx : last_idx + 1]).strip()
+    if (last_idx - first_idx + 1) <= max_chunk_lines and len(whole_text) <= max_chunk_chars:
+        return [
+            {
+                "text": whole_text,
+                "source_uri": source_uri,
+                "start_line": first_idx + 1,
+                "end_line": last_idx + 1,
+                "title_hint": target.stem,
+            }
+        ]
+
+    # 先拆出不跨越空行与 Markdown 标题的自然段落（1-based 闭区间）
+    segments: list[tuple[int, int]] = []
+    seg_start: int | None = None
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if not stripped:
+            if seg_start is not None:
+                segments.append((seg_start, idx))
+                seg_start = None
+            continue
+        if _HEADING_RE.match(ln) and seg_start is not None:
+            segments.append((seg_start, idx))
+            seg_start = idx + 1
+        elif seg_start is None:
+            seg_start = idx + 1
+    if seg_start is not None:
+        segments.append((seg_start, len(lines)))
+
+    # 进一步按行数与字符数上限拆分超长单段落，再合并过小相邻段落
+    atomic_spans: list[tuple[int, int]] = []
+    for s_ln, e_ln in segments:
+        cur_s = s_ln
+        cur_chars = 0
+        for ln_no in range(s_ln, e_ln + 1):
+            ln_len = len(lines[ln_no - 1]) + 1
+            if ln_no > cur_s and ((ln_no - cur_s + 1) > max_chunk_lines or (cur_chars + ln_len) > max_chunk_chars):
+                atomic_spans.append((cur_s, ln_no - 1))
+                cur_s = ln_no
+                cur_chars = ln_len
+            else:
+                cur_chars += ln_len
+        atomic_spans.append((cur_s, e_ln))
+
+    merged_spans: list[tuple[int, int]] = []
+    for s_ln, e_ln in atomic_spans:
+        if not merged_spans:
+            merged_spans.append((s_ln, e_ln))
+            continue
+        prev_s, prev_e = merged_spans[-1]
+        is_major_heading = bool(_HEADING_RE.match(lines[s_ln - 1]))
+        combined_lines = e_ln - prev_s + 1
+        combined_chars = sum(len(lines[i - 1]) + 1 for i in range(prev_s, e_ln + 1))
+        if not is_major_heading and combined_lines <= max_chunk_lines and combined_chars <= max_chunk_chars:
+            merged_spans[-1] = (prev_s, e_ln)
+        else:
+            merged_spans.append((s_ln, e_ln))
+
+    multi = len(merged_spans) > 1
+    chunks: list[dict[str, Any]] = []
+    for s_ln, e_ln in merged_spans:
+        chunk_text = "\n".join(lines[s_ln - 1 : e_ln]).strip()
+        if not chunk_text:
+            continue
+        chunks.append(
+            {
+                "text": chunk_text,
+                "source_uri": source_uri,
+                "start_line": s_ln,
+                "end_line": e_ln,
+                "title_hint": f"{target.stem}:{s_ln}-{e_ln}" if multi else target.stem,
+            }
+        )
+    return chunks
+
+
+def empty_dream_report(project_id: str = "default") -> dict[str, Any]:
+    """构造与真实空库完全同构的微睡眠周期零处理报告（供缺库场景直接返回）。"""
+    return {
+        "project_id": project_id,
+        "tasks_processed": 0,
+        "failed_tasks": 0,
+        "llm_used": False,
+        "llm_fallbacks": 0,
+        "memories_ingested": 0,
+        "duplicates_merged": 0,
+        "conflicts_detected": 0,
+        "decay": {"decayed": 0, "demoted_to_l3": 0},
+        "pointers": {
+            "checked": 0,
+            "healed": 0,
+            "missing": 0,
+            "drifted_unverified": 0,
+            "errors": 0,
+        },
+    }
 
 
 def _extract_semantic_guards(text: str) -> tuple[tuple[str, ...], set[str]]:
@@ -139,6 +265,7 @@ class FocalDreamer:
         start_line: int | None = None,
         end_line: int | None = None,
         title_hint: str = "",
+        conn: sqlite3.Connection | None = None,
     ) -> DreamTaskRecord:
         """极速入队观察文本（供 Hook 或后台观察器 <50ms 调用，不阻塞前台）。"""
         task = DreamTaskRecord(
@@ -152,7 +279,7 @@ class FocalDreamer:
                 "title_hint": title_hint,
             },
         )
-        return self.db.enqueue_dream_task(task)
+        return self.db.enqueue_dream_task(task, conn=conn)
 
     def _call_light_llm(
         self,
@@ -169,7 +296,8 @@ class FocalDreamer:
             "你是一个上下文记忆整理助手。请从给定交互草稿中提炼高价值结论，并检测是否与既有核心铁律冲突。"
             "严格返回 JSON 对象，字段包括: "
             "items (数组，元素含 title, content, kind[constraint|decision|fact|entity], surprise[0-1]), "
-            "conflicts (数组，元素含 pinned_id_or_title, description)。不要输出多余文本。"
+            "conflicts (数组，元素含 pinned_id_or_title, description, item_index[对应 items 数组中触发冲突项的整数下标，从0开始], candidate_title[触发冲突项的 title])。"
+            "不要输出多余文本。"
         )
         user_prompt = (
             "【既有 L1 核心铁律】\n"
@@ -319,7 +447,7 @@ class FocalDreamer:
                     continue
 
                 with self.db.transaction() as conn:
-                    # 写事务内复核最新状态与内容，防止并发 pin_memory 或更新引发误删
+                    # 内容相似度基于事务外快照，已改动的记忆交给下次整理重新比较。
                     fresh_keeper = self.db.get_memory(keeper.id, conn=conn)
                     fresh_dup = self.db.get_memory(dup.id, conn=conn)
                     if (
@@ -329,6 +457,10 @@ class FocalDreamer:
                         or fresh_keeper.status != MemoryStatus.ACTIVE
                         or fresh_dup.tier != MemoryTier.L2_GIST
                         or fresh_dup.status != MemoryStatus.ACTIVE
+                        or (fresh_keeper.title, fresh_keeper.content, fresh_keeper.kind)
+                        != (keeper.title, keeper.content, keeper.kind)
+                        or (fresh_dup.title, fresh_dup.content, fresh_dup.kind)
+                        != (dup.title, dup.content, dup.kind)
                     ):
                         continue
 
@@ -345,8 +477,23 @@ class FocalDreamer:
                         self.db.delete_pointers(redundant_ptr_ids, conn=conn)
 
                     merged_tags = list(dict.fromkeys([*fresh_keeper.tags, *fresh_dup.tags]))
-                    if merged_tags != fresh_keeper.tags:
-                        self.db.update_memory(fresh_keeper.id, tags=merged_tags, conn=conn)
+                    merged_access = fresh_keeper.access_count + fresh_dup.access_count
+                    merged_surprise = max(fresh_keeper.surprise_score, fresh_dup.surprise_score)
+                    merged_decay = max(fresh_keeper.decay_score, fresh_dup.decay_score)
+                    if (
+                        merged_tags != fresh_keeper.tags
+                        or merged_access != fresh_keeper.access_count
+                        or merged_surprise != fresh_keeper.surprise_score
+                        or merged_decay != fresh_keeper.decay_score
+                    ):
+                        self.db.update_memory(
+                            fresh_keeper.id,
+                            tags=merged_tags,
+                            access_count=merged_access,
+                            surprise_score=merged_surprise,
+                            decay_score=merged_decay,
+                            conn=conn,
+                        )
 
                     self.db.redirect_edges(fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn)
                     self.db.update_memory(
@@ -358,7 +505,6 @@ class FocalDreamer:
                     )
                     self.db.resolve_conflicts_for_memory(fresh_dup.id, status=ConflictStatus.DISMISSED, conn=conn)
 
-                keeper = self.db.get_memory(keeper.id) or keeper
                 dropped_ids.add(dup.id)
                 merged_count += 1
 
@@ -374,7 +520,7 @@ class FocalDreamer:
         errors = 0
 
         file_cache: dict[Path, list[str] | None] = {}
-        pending_updates: list[tuple[str, int, int, str, int]] = []
+        pending_updates: list[tuple[str, int, int, str, int, str]] = []
 
         for ptr in pointers:
             if ptr.source_type != "file":
@@ -400,8 +546,8 @@ class FocalDreamer:
                     cached_lines=cached_lines,
                 )
                 if res.healed and update_tuple is not None:
-                    eff_start, eff_end, new_hash, new_offset = update_tuple
-                    pending_updates.append((ptr.id, eff_start, eff_end, new_hash, new_offset))
+                    eff_start, eff_end, new_hash, new_offset, new_tail = update_tuple
+                    pending_updates.append((ptr.id, eff_start, eff_end, new_hash, new_offset, new_tail))
                     healed += 1
                 elif res.status_note.startswith("missing_file"):
                     missing += 1
@@ -413,9 +559,9 @@ class FocalDreamer:
 
         if pending_updates:
             with self.db.transaction() as conn:
-                for ptr_id, s_ln, e_ln, h_val, off in pending_updates:
+                for ptr_id, s_ln, e_ln, h_val, off, tail_anc in pending_updates:
                     self.db.update_pointer_location(
-                        ptr_id, s_ln, e_ln, h_val, anchor_offset=off, conn=conn
+                        ptr_id, s_ln, e_ln, h_val, anchor_offset=off, tail_anchor=tail_anc, conn=conn
                     )
 
         return {
@@ -432,9 +578,12 @@ class FocalDreamer:
         project_id: str = "default",
         half_life_hours: float = 72.0,
         demote_threshold: float = 0.25,
+        max_tasks: int = 50,
     ) -> dict[str, Any]:
         """执行一次完整的微睡眠整理周期（连接复用、连续网络熔断、指针容错降级与精准冲突关联）。"""
-        claimed_tasks = self.db.claim_pending_dream_tasks(project_id=project_id, limit=50)
+        self.engine.verify_db_identity()
+        safe_limit = max(1, min(50, max_tasks))
+        claimed_tasks = self.db.claim_pending_dream_tasks(project_id=project_id, limit=safe_limit)
         pinned = self.db.list_memories(
             project_id=project_id,
             tiers=[MemoryTier.L1_PINNED],
@@ -456,6 +605,7 @@ class FocalDreamer:
         http_client = httpx.Client(timeout=self.config.timeout_seconds) if self.config.api_key else None
         try:
             for task in claimed_tasks:
+                self.engine.verify_db_identity()
                 try:
                     text = str(task.payload.get("text") or "").strip()
                     llm_res: dict[str, Any] | None = None
@@ -473,8 +623,8 @@ class FocalDreamer:
                     raw_items = llm_res.get("items") if isinstance(llm_res, dict) else None
                     usable_items = (
                         [
-                            it
-                            for it in raw_items
+                            (item_index, it)
+                            for item_index, it in enumerate(raw_items)
                             if isinstance(it, dict) and str(it.get("content") or "").strip()
                         ]
                         if isinstance(raw_items, list)
@@ -489,15 +639,31 @@ class FocalDreamer:
                         if isinstance(raw_items, list) and len(raw_items) > 0:
                             llm_fallbacks += 1
                             logger.warning("LLM 返回非空 items 但缺少可用 content 字段，已降级启发式提取")
-                        extracted_items = self._heuristic_extract(task.payload)
+                        extracted_items = list(enumerate(self._heuristic_extract(task.payload)))
 
                     source_uri = task.payload.get("source_uri")
                     start_line = task.payload.get("start_line")
                     end_line = task.payload.get("end_line")
 
-                    # 先在事务外准备合法可提交负载与降级（不把磁盘 I/O 放进写锁中）
-                    prepared_commits: list[dict[str, Any]] = []
-                    for item in extracted_items:
+                    # 同一任务提取的记忆共享源范围，只在事务外读取一次文件。
+                    prebuilt_ptr: PointerRecord | None = None
+                    source_note = ""
+                    if extracted_items and source_uri and start_line and end_line:
+                        try:
+                            prebuilt_ptr = pointer.build_pointer(
+                                "probe",
+                                str(source_uri),
+                                int(start_line),
+                                int(end_line),
+                                base_dir=self.engine.base_dir,
+                                allow_outside_base=self.engine.allow_outside_paths,
+                            )
+                        except (OSError, TypeError, ValueError, OverflowError) as ptr_err:
+                            logger.warning("观察指针已失效 (%s)，降级为纯文本记忆入库: %s", source_uri, ptr_err)
+                            source_note = f"\n[原关联路径: {source_uri}]"
+
+                    prepared_commits: list[tuple[int, dict[str, Any]]] = []
+                    for item_index, item in extracted_items:
                         raw_content = str(item.get("content") or "").strip()
                         if not raw_content:
                             continue
@@ -517,49 +683,29 @@ class FocalDreamer:
 
                         commit_kwargs: dict[str, Any] = {
                             "title": raw_title,
-                            "content": raw_content,
+                            "content": raw_content + source_note,
                             "project_id": project_id,
                             "tier": MemoryTier.L2_GIST,
                             "kind": kind,
                             "surprise_score": surprise,
                             "check_conflicts": not task_llm_used,
                         }
-                        if source_uri and start_line and end_line:
-                            try:
-                                # 预检指针有效性（如文件被删或越界提前降级纯文本）
-                                from focal_mem.pointer import build_pointer
-
-                                build_pointer(
-                                    "probe",
-                                    str(source_uri),
-                                    int(start_line),
-                                    int(end_line),
-                                    base_dir=self.engine.base_dir,
-                                    allow_outside_base=self.engine.allow_outside_paths,
-                                )
-                                commit_kwargs.update(
-                                    {
-                                        "file_path": str(source_uri),
-                                        "start_line": int(start_line),
-                                        "end_line": int(end_line),
-                                    }
-                                )
-                            except (FileNotFoundError, ValueError) as ptr_err:
-                                logger.warning("观察指针已失效 (%s)，降级为纯文本记忆入库: %s", source_uri, ptr_err)
-                                commit_kwargs["content"] = f"{raw_content}\n[原关联路径: {source_uri}]"
-                        prepared_commits.append(commit_kwargs)
+                        if prebuilt_ptr is not None:
+                            commit_kwargs["prebuilt_pointer"] = prebuilt_ptr.model_copy(update={"id": new_id("ptr")})
+                        prepared_commits.append((item_index, commit_kwargs))
 
                     # 在单一事务中原子写入所有提取记忆、精确关联冲突并校验任务租约代数
                     task_ingested = 0
                     task_conflicts = 0
                     with self.db.transaction() as tx_conn:
-                        created_ids: list[str] = []
-                        created_by_title: dict[str, str] = {}
-                        for ck in prepared_commits:
+                        created_by_index: dict[int, str] = {}
+                        created_by_title: dict[str, str | None] = {}
+                        for item_index, ck in prepared_commits:
                             res = self.engine.commit_memory(**ck, conn=tx_conn)
                             cid = res["memory"]["id"]
-                            created_ids.append(cid)
-                            created_by_title[ck["title"]] = cid
+                            created_by_index[item_index] = cid
+                            title = ck["title"]
+                            created_by_title[title] = None if title in created_by_title else cid
                             task_ingested += 1
                             task_conflicts += len(res["conflicts"])
 
@@ -572,7 +718,8 @@ class FocalDreamer:
                                     ref = str(
                                         conf.get("pinned_id_or_title") or conf.get("pinned_title") or ""
                                     ).strip()
-                                    cleaned_ref = re.sub(r"^\[([^\]]+)\]\s*", r"\1", ref)
+                                    bracketed_id = re.match(r"^\[([^\]]+)\]", ref)
+                                    cleaned_ref = bracketed_id[1].strip() if bracketed_id else ref
                                     target_pin = (
                                         pinned_by_id.get(cleaned_ref)
                                         or pinned_by_title.get(ref)
@@ -588,9 +735,9 @@ class FocalDreamer:
                                     # 仅在显式提供合法 item_index 或匹配 candidate_title 时绑定，否则保持 None 防错绑
                                     cand_id: str | None = None
                                     raw_idx = conf.get("item_index")
-                                    if isinstance(raw_idx, int) and 0 <= raw_idx < len(created_ids):
-                                        cand_id = created_ids[raw_idx]
-                                    elif isinstance(conf.get("candidate_title"), str):
+                                    if type(raw_idx) is int:
+                                        cand_id = created_by_index.get(raw_idx)
+                                    if cand_id is None and isinstance(conf.get("candidate_title"), str):
                                         cand_id = created_by_title.get(conf["candidate_title"].strip())
 
                                     self.db.add_conflict(
@@ -618,6 +765,7 @@ class FocalDreamer:
                     ingested += task_ingested
                     new_conflicts += task_conflicts
                 except Exception as exc:
+                    self.engine.verify_db_identity()
                     failed_tasks += 1
                     logger.warning("处理微睡眠任务 %s 失败: %s", task.id, exc)
                     self.db.mark_dream_task(
@@ -631,13 +779,17 @@ class FocalDreamer:
             if http_client is not None:
                 http_client.close()
 
+        self.engine.verify_db_identity()
         merged = self._deduplicate_l2(project_id)
+        self.engine.verify_db_identity()
         decay_report = self.engine.apply_decay_and_tier_shift(
             project_id=project_id,
             half_life_hours=half_life_hours,
             demote_threshold=demote_threshold,
         )
+        self.engine.verify_db_identity()
         pointer_report = self._audit_pointers(project_id)
+        self.engine.verify_db_identity()
 
         return {
             "project_id": project_id,

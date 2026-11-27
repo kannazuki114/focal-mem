@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
 import sqlite3
+import stat
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,10 +30,11 @@ from focal_mem.models import (
     PointerRecord,
     utc_now_iso,
 )
+from focal_mem.workspace import assert_storage_path_safe
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _UNSET: Any = object()
 _SQL_CHUNK_SIZE = 400
 _QUERY_SPLIT_RE = re.compile(r"[\s,，。、；;：:|/]+")
@@ -55,33 +60,135 @@ def _safe_json_loads(raw: str | None, fallback: Any, context: str) -> Any:
         return fallback
 
 
+def get_file_identity(path: str | Path) -> tuple[int, int] | None:
+    """获取普通文件在操作系统上的设备与索引节点标识，用于监测删库或同路径换库。"""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_dev, st.st_ino
+
+
+@contextmanager
+def staged_database_path(workspace_dir: Path, target: Path) -> Iterator[Path]:
+    """在目标卷分配独占暂存目录，并清除暂存库及其日志文件。"""
+    assert_storage_path_safe(workspace_dir, target)
+    directory = target.parent
+    try:
+        directory.mkdir(parents=True)
+        created_dir = True
+    except FileExistsError:
+        created_dir = False
+    stage_dir: Path | None = None
+    try:
+        try:
+            stage_dir = Path(tempfile.mkdtemp(prefix=".focal-stage-", dir=directory))
+        except FileNotFoundError:
+            # 另一进程的失败清理可能在暂存目录建立前移除空父目录。
+            directory.mkdir(parents=True, exist_ok=True)
+            created_dir = True
+            stage_dir = Path(tempfile.mkdtemp(prefix=".focal-stage-", dir=directory))
+        yield stage_dir / "stage.db"
+    finally:
+        if stage_dir is not None:
+            try:
+                shutil.rmtree(stage_dir)
+            except OSError:
+                logger.exception("无法清理暂存记忆库目录: %s", stage_dir)
+        if created_dir:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+
+def publish_staged_database(db: FocalDatabase, workspace_dir: Path, target: Path) -> None:
+    """先将 WAL 全部写回，再原子发布主库文件。已存在的目标不被覆盖。"""
+    with db.connect() as conn:
+        busy, log_pages, checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if busy or log_pages != checkpointed:
+            raise RuntimeError(f"暂存记忆库 WAL 未完成检查点: {db.db_path}")
+
+    assert_storage_path_safe(workspace_dir, target)
+    if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        if not target.exists():
+            raise ValueError(f"目标记忆库缺失但仍有 SQLite 日志文件: {target}")
+    os.link(db.db_path, target)
+
+
 class FocalDatabase:
     """单文件 SQLite 记忆数据库封装，负责 Schema 版本管理、WAL 调优与事务化读写。"""
 
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self, db_path: str | Path, *, create_if_missing: bool = True, read_only: bool = False
+    ) -> None:
+        if read_only and create_if_missing:
+            raise ValueError("只读数据库必须使用 create_if_missing=False")
+        self.db_path = Path(db_path).absolute()
+        self.create_if_missing = create_if_missing
+        self.read_only = read_only
         self._fts_tokenizer = "trigram"
-        self._init_schema()
+        self.file_identity = get_file_identity(self.db_path)
+        if self.file_identity is not None:
+            self._open_existing_schema()
+        elif self.db_path.exists() or self.db_path.is_symlink():
+            raise ValueError(f"记忆库路径不是普通文件: {self.db_path}")
+        elif create_if_missing:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
+        else:
+            raise FileNotFoundError(f"记忆库文件不存在: {self.db_path}")
+
+    def verify_file_identity(self) -> None:
+        """拒绝在文件被删除或替换后继续使用绑定到旧库的对象。"""
+        current = get_file_identity(self.db_path)
+        if current is None:
+            raise FileNotFoundError(f"记忆库文件已在操作途中被删除: {self.db_path}")
+        if current != self.file_identity:
+            raise RuntimeError(f"记忆库文件已在操作途中被替换: {self.db_path}")
+
+    def _sqlite_uri(self, mode: str) -> str:
+        """将本地数据库路径编码为带访问模式的 SQLite URI（安全转义空格、中文与 %/#）。"""
+        return f"{self.db_path.as_uri()}?mode={mode}"
 
     @contextmanager
-    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        """获取启用了 WAL 参数与外键约束的数据库连接；PRAGMA 与写锁均受异常安全保护。"""
+    def connect(self, *, immediate: bool = False, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        """获取启用了 WAL 参数与外键约束的数据库连接；支持纯只读 URI 打开以防止意外建库。"""
+        read_only = read_only or self.read_only
+        if read_only and immediate:
+            raise ValueError("read_only 连接不可与 immediate=True 写事务混用")
+
+        creating = self.file_identity is None and self.create_if_missing and not read_only
+        if not creating:
+            self.verify_file_identity()
+        mode = "ro" if read_only else "rwc" if creating else "rw"
         conn = sqlite3.connect(
-            str(self.db_path),
+            self._sqlite_uri(mode),
+            uri=True,
             timeout=10.0,
-            isolation_level=None if immediate else "",
+            isolation_level=None if immediate or read_only else "",
         )
-        conn.row_factory = sqlite3.Row
         try:
+            if creating:
+                self.file_identity = get_file_identity(self.db_path)
+            self.verify_file_identity()
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=10000;")
             conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA temp_store=MEMORY;")
-            if immediate:
-                conn.execute("BEGIN IMMEDIATE;")
+            if not read_only:
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA temp_store=MEMORY;")
+                if immediate:
+                    conn.execute("BEGIN IMMEDIATE;")
+            self.verify_file_identity()
             yield conn
-            if immediate:
+            self.verify_file_identity()
+            if read_only:
+                if conn.in_transaction:
+                    conn.rollback()
+            elif immediate:
                 if conn.in_transaction:
                     conn.execute("COMMIT;")
             else:
@@ -89,7 +196,7 @@ class FocalDatabase:
         except Exception:
             if conn.in_transaction:
                 try:
-                    if immediate:
+                    if immediate and not read_only:
                         conn.execute("ROLLBACK;")
                     else:
                         conn.rollback()
@@ -106,14 +213,45 @@ class FocalDatabase:
             yield conn
 
     @contextmanager
-    def _use_conn(self, conn: sqlite3.Connection | None, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    def _use_conn(
+        self,
+        conn: sqlite3.Connection | None,
+        *,
+        immediate: bool = False,
+        read_only: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
         if conn is not None:
             if immediate and not conn.in_transaction:
                 raise RuntimeError("复用外部连接执行写操作时必须处于活跃事务（请通过 transaction() 获取连接）")
             yield conn
         else:
-            with self.connect(immediate=immediate) as local_conn:
+            with self.connect(immediate=immediate, read_only=read_only) as local_conn:
                 yield local_conn
+
+    def _open_existing_schema(self) -> None:
+        """校验既有数据库表结构完整性，仅在 schema 版本落后时升级，绝不创建新库或覆写异构文件。"""
+        required_tables = {"memories", "causal_edges", "pointers", "conflicts", "dream_queue", "memories_fts"}
+        try:
+            with self.connect(read_only=True) as conn:
+                rows = conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+                existing_tables = {r["name"]: (r["sql"] or "") for r in rows}
+                missing = required_tables - existing_tables.keys()
+                if missing:
+                    raise ValueError(f"现有文件缺少 FocalMem 核心表 {sorted(missing)}: {self.db_path}")
+                check = conn.execute("PRAGMA quick_check(1);").fetchone()
+                if not check or check[0] != "ok":
+                    raise ValueError(f"现有记忆库完整性检查失败: {self.db_path}")
+                current_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"无法打开现有记忆库（文件可能已损坏或无权访问） {self.db_path}: {exc}") from exc
+
+        fts_sql = existing_tables["memories_fts"]
+        self._fts_tokenizer = "trigram" if "trigram" in fts_sql.lower() else "unicode61"
+
+        if current_ver < SCHEMA_VERSION and not self.read_only:
+            self._init_schema()
 
     def _init_schema(self) -> None:
         """在原子写事务中初始化并幂等升级核心表结构、索引与 FTS5 全文检索索引。"""
@@ -172,6 +310,7 @@ class FocalDatabase:
                 end_line INTEGER NOT NULL,
                 anchor_text TEXT NOT NULL DEFAULT '',
                 anchor_offset INTEGER NOT NULL DEFAULT 0,
+                tail_anchor TEXT NOT NULL DEFAULT '',
                 snippet_hash TEXT NOT NULL DEFAULT '',
                 verified_at TEXT NOT NULL,
                 FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
@@ -222,6 +361,8 @@ class FocalDatabase:
                 ptr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pointers);").fetchall()}
                 if "anchor_offset" not in ptr_cols:
                     conn.execute("ALTER TABLE pointers ADD COLUMN anchor_offset INTEGER NOT NULL DEFAULT 0;")
+                if "tail_anchor" not in ptr_cols:
+                    conn.execute("ALTER TABLE pointers ADD COLUMN tail_anchor TEXT NOT NULL DEFAULT '';")
 
                 dq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dream_queue);").fetchall()}
                 if "attempts" not in dq_cols:
@@ -360,6 +501,7 @@ class FocalDatabase:
             end_line=int(row["end_line"]),
             anchor_text=row["anchor_text"],
             anchor_offset=int(row["anchor_offset"]) if "anchor_offset" in row.keys() else 0,
+            tail_anchor=row["tail_anchor"] if "tail_anchor" in row.keys() else "",
             snippet_hash=row["snippet_hash"],
             verified_at=row["verified_at"],
         )
@@ -494,8 +636,8 @@ class FocalDatabase:
                     """
                     INSERT INTO pointers (
                         id, memory_id, source_type, uri, start_line, end_line,
-                        anchor_text, anchor_offset, snippet_hash, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        anchor_text, anchor_offset, tail_anchor, snippet_hash, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         ptr.id,
@@ -506,6 +648,7 @@ class FocalDatabase:
                         ptr.end_line,
                         ptr.anchor_text,
                         ptr.anchor_offset,
+                        ptr.tail_anchor,
                         ptr.snippet_hash,
                         ptr.verified_at,
                     ),
@@ -521,7 +664,7 @@ class FocalDatabase:
 
     def get_memory(self, memory_id: str, *, conn: sqlite3.Connection | None = None) -> MemoryRecord | None:
         """按 ID 获取单个记忆节点及附属指针。"""
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             row = c.execute("SELECT * FROM memories WHERE id = ?;", (memory_id,)).fetchone()
             if row is None:
                 return None
@@ -539,7 +682,7 @@ class FocalDatabase:
         if not unique_ids:
             return {}
         out: dict[str, MemoryRecord] = {}
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             ptr_map = self._fetch_pointers_map(c, unique_ids)
             for chunk in _chunks(unique_ids):
                 placeholders = ",".join("?" for _ in chunk)
@@ -580,7 +723,7 @@ class FocalDatabase:
             f"SELECT * FROM memories WHERE {' AND '.join(clauses)} "
             "ORDER BY surprise_score DESC, updated_at DESC LIMIT ? OFFSET ?;"
         )
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             rows = c.execute(sql, params).fetchall()
             ids = [r["id"] for r in rows]
             ptr_map = self._fetch_pointers_map(c, ids)
@@ -597,6 +740,7 @@ class FocalDatabase:
         status: MemoryStatus | None = None,
         surprise_score: float | None = None,
         decay_score: float | None = None,
+        access_count: int | None = None,
         valid_to: str | None = _UNSET,
         touch_access: bool = False,
         conn: sqlite3.Connection | None = None,
@@ -619,7 +763,11 @@ class FocalDatabase:
             new_surprise = surprise_score if surprise_score is not None else existing.surprise_score
             new_decay = decay_score if decay_score is not None else existing.decay_score
             new_valid_to = existing.valid_to if valid_to is _UNSET else valid_to
-            new_access_count = existing.access_count + (1 if touch_access else 0)
+            new_access_count = (
+                access_count
+                if access_count is not None
+                else existing.access_count + (1 if touch_access else 0)
+            )
             new_last_accessed = now if touch_access else existing.last_accessed_at
 
             # 先构造并完成 Pydantic 边界校验，避免校验失败前污染表数据
@@ -719,8 +867,8 @@ class FocalDatabase:
                 """
                 INSERT INTO pointers (
                     id, memory_id, source_type, uri, start_line, end_line,
-                    anchor_text, anchor_offset, snippet_hash, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    anchor_text, anchor_offset, tail_anchor, snippet_hash, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     pointer.id,
@@ -731,6 +879,7 @@ class FocalDatabase:
                     pointer.end_line,
                     pointer.anchor_text,
                     pointer.anchor_offset,
+                    pointer.tail_anchor,
                     pointer.snippet_hash,
                     pointer.verified_at,
                 ),
@@ -765,7 +914,7 @@ class FocalDatabase:
         return removed
 
     def get_pointer(self, pointer_id: str, *, conn: sqlite3.Connection | None = None) -> PointerRecord | None:
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             row = c.execute("SELECT * FROM pointers WHERE id = ?;", (pointer_id,)).fetchone()
             return self._row_to_pointer(row) if row else None
 
@@ -776,7 +925,7 @@ class FocalDatabase:
         active_only: bool = True,
         conn: sqlite3.Connection | None = None,
     ) -> list[PointerRecord]:
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             status_clause = "AND m.status = 'active'" if active_only else ""
             rows = c.execute(
                 f"""
@@ -796,28 +945,22 @@ class FocalDatabase:
         snippet_hash: str,
         *,
         anchor_offset: int | None = None,
+        tail_anchor: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """在自愈重定位成功后更新指针位置、锚点偏移与校验和。"""
+        """在自愈重定位成功后更新指针位置、首尾锚点偏移与校验和。"""
+        set_parts = ["start_line = ?", "end_line = ?", "snippet_hash = ?", "verified_at = ?"]
+        params: list[object] = [start_line, end_line, snippet_hash, utc_now_iso()]
+        if anchor_offset is not None:
+            set_parts.append("anchor_offset = ?")
+            params.append(anchor_offset)
+        if tail_anchor is not None:
+            set_parts.append("tail_anchor = ?")
+            params.append(tail_anchor)
+        params.append(pointer_id)
+
         with self._use_conn(conn, immediate=True) as c:
-            if anchor_offset is not None:
-                cur = c.execute(
-                    """
-                    UPDATE pointers
-                    SET start_line = ?, end_line = ?, anchor_offset = ?, snippet_hash = ?, verified_at = ?
-                    WHERE id = ?;
-                    """,
-                    (start_line, end_line, anchor_offset, snippet_hash, utc_now_iso(), pointer_id),
-                )
-            else:
-                cur = c.execute(
-                    """
-                    UPDATE pointers
-                    SET start_line = ?, end_line = ?, snippet_hash = ?, verified_at = ?
-                    WHERE id = ?;
-                    """,
-                    (start_line, end_line, snippet_hash, utc_now_iso(), pointer_id),
-                )
+            cur = c.execute(f"UPDATE pointers SET {', '.join(set_parts)} WHERE id = ?;", params)
             return cur.rowcount > 0
 
     def add_edge(self, edge: CausalEdgeRecord, *, conn: sqlite3.Connection | None = None) -> CausalEdgeRecord:
@@ -892,7 +1035,7 @@ class FocalDatabase:
         if not unique_ids:
             return []
         edge_map: dict[str, CausalEdgeRecord] = {}
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             for chunk in _chunks(unique_ids):
                 placeholders = ",".join("?" for _ in chunk)
                 params: list[object] = [*chunk, *chunk]
@@ -941,7 +1084,7 @@ class FocalDatabase:
     ) -> list[ConflictRecord]:
         if limit <= 0:
             return []
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             rows = c.execute(
                 "SELECT * FROM conflicts WHERE project_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT ?;",
                 (project_id, limit),
@@ -1020,7 +1163,7 @@ class FocalDatabase:
     ) -> list[DreamTaskRecord]:
         if limit <= 0:
             return []
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             rows = c.execute(
                 "SELECT * FROM dream_queue WHERE project_id = ? AND status = 'pending' ORDER BY created_at ASC LIMIT ?;",
                 (project_id, limit),
@@ -1160,14 +1303,25 @@ class FocalDatabase:
         tokens = list(dict.fromkeys(tokens))[:12]
 
         matched_ids: list[str] = []
-        with self._use_conn(conn, immediate=False) as c:
+        with self._use_conn(conn, immediate=False, read_only=True) as c:
             if not c.in_transaction:
                 c.execute("BEGIN DEFERRED;")
-            # 阶段 1：对满足当前 tokenizer 最小长度门槛的词元走 FTS5 AND 匹配
+            # 阶段 1：只要存在可走 FTS5 的长词元，先走 FTS5 倒排筛候选并在同条 SQL 内过滤短词（防单短词整句短路）
             fts_min_len = 3 if self._fts_tokenizer == "trigram" else 1
             fts_tokens = [tok for tok in tokens if len(tok) >= fts_min_len]
-            if fts_tokens and len(fts_tokens) == len(tokens):
+            short_tokens = [tok for tok in tokens if len(tok) < fts_min_len]
+            if fts_tokens:
                 fts_expr = " AND ".join('"' + tok.replace('"', '""') + '"' for tok in fts_tokens)
+                short_clauses: list[str] = []
+                short_params: list[object] = []
+                for stok in short_tokens:
+                    pat = f"%{_escape_like(stok)}%"
+                    # 使用索引中的标签原文，避免命中 memories.tags 的 JSON 引号或转义符。
+                    short_clauses.append(
+                        "(m.title LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR f.tags LIKE ? ESCAPE '\\')"
+                    )
+                    short_params.extend([pat, pat, pat])
+                short_sql = f"AND {' AND '.join(short_clauses)}" if short_clauses else ""
                 try:
                     fts_rows = c.execute(
                         f"""
@@ -1178,10 +1332,11 @@ class FocalDatabase:
                           AND m.status IN ({status_placeholders})
                           {tier_clause}
                           AND memories_fts MATCH ?
+                          {short_sql}
                         ORDER BY bm25(memories_fts, 0.0, 0.0, 3.0, 1.0, 2.0), m.surprise_score DESC
                         LIMIT ?;
                         """,
-                        [project_id, *allowed_statuses, *tier_params, fts_expr, limit],
+                        [project_id, *allowed_statuses, *tier_params, fts_expr, *short_params, limit],
                     ).fetchall()
                     matched_ids = [r["id"] for r in fts_rows]
                 except sqlite3.OperationalError:

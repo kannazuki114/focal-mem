@@ -106,6 +106,7 @@ def test_dedup_preserves_swapped_numbers_and_ambiguous_anchor_stays_unverified(t
 
 def test_stop_hook_boundary_aligned_cursor_does_not_drop_next_record(tmp_path: Path, monkeypatch, capsys) -> None:
     db_path = tmp_path / "focal.db"
+    engine = FocalEngine(db_path, base_dir=tmp_path)
     transcript = tmp_path / "t.jsonl"
     line1 = json.dumps({"type": "USER_INPUT", "text": "第一轮必须记住的结论"}, ensure_ascii=False) + "\n"
     transcript.write_bytes(line1.encode("utf-8"))
@@ -129,7 +130,6 @@ def test_stop_hook_boundary_aligned_cursor_does_not_drop_next_record(tmp_path: P
     assert main(["--workspace", str(tmp_path), "--db", str(db_path), "hook", "stop"]) == 0
     capsys.readouterr()
 
-    engine = FocalEngine(db_path, base_dir=tmp_path)
     tasks = engine.db.list_pending_dream_tasks()
     assert len(tasks) == 2
     assert "第二轮追加的新结论绝不能被吞掉" in tasks[1].payload["text"]

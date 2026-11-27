@@ -76,6 +76,9 @@ uv run focal --workspace /path/to/your/project init --client generic
 
 # Add --portable to avoid hardcoding machine-local absolute paths
 uv run focal --workspace /path/to/your/project init --client antigravity --portable
+
+# Or run as a global dynamic-routing MCP server (lazily stores per-project .focal/focal.db via workspace_path)
+uv run focal mcp --workspace-routing
 ```
 
 ---
@@ -113,26 +116,35 @@ uv run focal dream
 
 # Export a clean Markdown handoff snapshot (for new sessions or web AI chats)
 uv run focal export --snapshot
+
+# Inspect or migrate projects from a legacy central global DB into per-project .focal/focal.db
+uv run focal list-legacy
+uv run focal --workspace /path/to/your/project migrate-legacy
 ```
 
 ---
 
 ## MCP Tools & Resources
 
-The standard `stdio` MCP server (`focal mcp`) exposes:
+The standard `stdio` MCP server (`focal mcp`, or `focal mcp --workspace-routing` for global plugins) exposes:
 
 | Tool / Resource | Purpose |
 | :--- | :--- |
-| `memory_bootstrap` | Load `L1_PINNED` invariants, open conflicts, budget-trimmed `L2_GIST` cards, and `superseded` guardrails. |
+| `memory_bootstrap` | Load `L1_PINNED` invariants, open conflicts, budget-trimmed `L2_GIST` cards, and `superseded` guardrails (zero-side-effect if DB is absent). |
 | `graph_query` | Hybrid FTS5 + escaped `LIKE` + N-hop causal graph query returning gists and pointer IDs. |
-| `pointer_hydrate` | Fetch exact source lines from disk (with automatic line-shift self-healing) and boost node freshness. |
-| `memory_commit` | Persist a new memory node with optional pointer, causal parent edge, and L1 conflict check. |
+| `pointer_hydrate` | Fetch exact source lines from disk (with line-shift/stretch self-healing and size caps) and boost node freshness. |
+| `memory_commit` | Persist a new memory node with optional pointer, causal parent edge, and L1 conflict check (lazily initializes `.focal/focal.db` on first commit). |
+| `memory_pin` | Promote an existing memory node to `L1_PINNED` and check L1 conflict invariants. |
+| `memory_forget` | Mark an obsolete/noisy memory as `forgotten` (excluded from recall and dismisses linked open conflicts). |
+| `memory_ingest` | Enqueue raw text or automatically chunked source files into the Dreamer queue (with optional immediate cycle). |
 | `memory_supersede` | Atomically deprecate an obsolete decision and link its replacement via a `SUPERSEDES` edge. |
 | `memory_resolve_conflict` | Mark an open conflict as `resolved` or `dismissed`. |
-| `dream_consolidate` | Run a micro-sleep cycle (ingest queue, deduplicate, decay L2->L3, audit active pointers). |
+| `dream_consolidate` | Run a micro-sleep cycle (`max_tasks` batching, defaults to 10; deduplicate with access-count inheritance, decay L2->L3, audit pointers). |
 | `memory_export_snapshot` | Render a clean Markdown handoff snapshot. |
-| `focal://l1-pinned` | MCP Resource exposing the default project snapshot (`text/markdown`). |
-| `focal://snapshot/{project_id}` | Parameterized MCP Resource template for multi-project snapshots. |
+| `focal://l1-pinned` | MCP Resource exposing the fixed-mode default project snapshot (`text/markdown`). |
+| `focal://snapshot/{project_id}` | Parameterized MCP Resource template for fixed-mode multi-project snapshots. |
+
+> All 11 MCP tools require an absolute project root as `workspace_path` in dynamic mode (`--workspace-routing` or `FOCAL_MEM_WORKSPACE_ROUTING=1`). The argument is optional in fixed mode. In dynamic mode tools route to `<workspace_path>/.focal/focal.db`, and only write operations (`memory_commit` / `memory_ingest`) lazily initialize the project database.
 
 ---
 

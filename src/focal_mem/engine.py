@@ -20,6 +20,7 @@ from focal_mem.models import (
     MemoryRecord,
     MemoryStatus,
     MemoryTier,
+    PointerRecord,
     utc_now_iso,
 )
 from focal_mem.pointer import build_pointer, read_pointer
@@ -50,26 +51,74 @@ def _gist_preview(text: str, max_chars: int = 180) -> str:
     return compact[: max_chars - 3] + "..."
 
 
-def _extract_terms(text: str, tags: list[str] | None = None) -> set[str]:
-    """提取去噪后的中英文关键特征，纳入 tags 及 2 字符关键技术缩写，消除字长膨胀误报。"""
+def _extract_ascii_terms(text: str, tags: list[str] | None = None) -> set[str]:
+    """提取去噪后的英文与数字关键词集合。"""
     combined = f"{text} {' '.join(tags or [])}"
-    ascii_words = {
+    return {
         w.lower()
         for w in re.findall(r"[A-Za-z0-9_]{2,}", combined)
         if w.lower() not in _STOP_TERMS
     }
-    cjk_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", combined)
-    cjk_terms: set[str] = set()
-    for chunk in cjk_chunks:
-        if len(chunk) == 2:
-            if chunk not in _STOP_TERMS:
-                cjk_terms.add(chunk)
-        else:
-            for i in range(len(chunk) - 1):
-                bg = chunk[i : i + 2]
-                if bg not in _STOP_TERMS:
-                    cjk_terms.add(bg)
-    return ascii_words | cjk_terms
+
+
+def _extract_cjk_chunks(text: str, tags: list[str] | None = None) -> list[str]:
+    """提取去重后的连续中文片段列表。"""
+    combined = f"{text} {' '.join(tags or [])}"
+    return list(dict.fromkeys(re.findall(r"[\u4e00-\u9fff]{2,}", combined)))
+
+
+def _longest_common_cjk_substrings(chunks_a: list[str], chunks_b: list[str]) -> list[str]:
+    """查找两个中文片段集之间的极大公共连续子串，避免单一 3+ 字词被 2-gram 切分放大为多个特征。"""
+    raw_matches: set[str] = set()
+    for a in chunks_a:
+        for b in chunks_b:
+            la, lb = len(a), len(b)
+            dp = [0] * (lb + 1)
+            for i in range(1, la + 1):
+                new_dp = [0] * (lb + 1)
+                for j in range(1, lb + 1):
+                    if a[i - 1] == b[j - 1]:
+                        length = dp[j - 1] + 1
+                        new_dp[j] = length
+                        if length >= 2:
+                            # 向后看一位，若下一字符不再相同，或到达任一字符串末尾，即为极大匹配段
+                            if i == la or j == lb or a[i] != b[j]:
+                                sub = a[i - length : i]
+                                if sub not in _STOP_TERMS:
+                                    raw_matches.add(sub)
+                dp = new_dp
+
+    # 剔除被更长公共串完全包含的子串，防止单次命中重复计数
+    ordered = sorted(raw_matches, key=len, reverse=True)
+    maximal: list[str] = []
+    for sub in ordered:
+        if any(sub != existing and sub in existing for existing in maximal):
+            continue
+        maximal.append(sub)
+    return maximal
+
+
+def _compute_concept_overlap(
+    cand_ascii: set[str],
+    cand_cjk: list[str],
+    pin_ascii: set[str],
+    pin_cjk: list[str],
+) -> tuple[list[str], int]:
+    """计算独立概念重叠列表与有效特征权重（3-5 字单个中文词严格计 1 权重）。"""
+    ascii_hits = sorted(cand_ascii & pin_ascii)
+    cjk_hits = _longest_common_cjk_substrings(cand_cjk, pin_cjk)
+    weight = len(ascii_hits)
+    for phrase in cjk_hits:
+        # 若极大连续中文重合仅 2~5 字（如“世界观”“微服务”），封顶只计 1 个概念；>=6 字的整段短语计 2 权重
+        weight += 2 if len(phrase) >= 6 else 1
+    return [*cjk_hits, *ascii_hits], weight
+
+
+def _extract_terms(text: str, tags: list[str] | None = None) -> set[str]:
+    """兼容方法：提取英文关键词与连续中文概念集合。"""
+    return _extract_ascii_terms(text, tags) | {
+        c for c in _extract_cjk_chunks(text, tags) if c not in _STOP_TERMS
+    }
 
 
 def _has_marker(text_lower: str) -> bool:
@@ -100,6 +149,91 @@ def _normalize_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def empty_bootstrap_pack(project_id: str = "default", *, max_chars: int = 8000) -> dict[str, Any]:
+    """构造与真实空库完全同构的开局对焦空数据包（供缺库只读兜底复用）。"""
+    safe_max_chars = max(500, max_chars)
+    return {
+        "project_id": project_id,
+        "open_conflicts": [],
+        "l1_pinned": [],
+        "l2_gist": [],
+        "superseded_guardrails": [],
+        "budget": {
+            "used_chars": 0,
+            "max_chars": safe_max_chars,
+            "truncated": False,
+        },
+    }
+
+
+def empty_graph_result(
+    query: str,
+    *,
+    depth: int = 1,
+    include_superseded: bool = False,
+) -> dict[str, Any]:
+    """构造与真实空库完全同构的图谱检索空结果（供缺库只读兜底复用）。"""
+    hops = max(0, min(2, depth))
+    return {
+        "query": query,
+        "depth_applied": hops,
+        "include_superseded": include_superseded,
+        "nodes": [],
+        "edges": [],
+    }
+
+
+def prepare_commit_payload(
+    *,
+    title: str,
+    content: str,
+    project_id: str = "default",
+    tier: MemoryTier = MemoryTier.L2_GIST,
+    kind: MemoryKind = MemoryKind.FACT,
+    tags: list[str] | None = None,
+    surprise_score: float = 0.6,
+    file_path: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    anchor_text: str | None = None,
+    prebuilt_pointer: PointerRecord | None = None,
+    base_dir: Path,
+    allow_outside_paths: bool = False,
+) -> MemoryRecord:
+    """在触及任何数据库或写锁前完成字段校验与可选指针哈希构建。"""
+    clean_title = title.strip()
+    clean_content = content.strip()
+    if not clean_title or not clean_content:
+        raise ValueError("记忆 title 与 content 均不可为空")
+
+    mem = MemoryRecord(
+        project_id=project_id,
+        tier=tier,
+        kind=kind,
+        title=clean_title,
+        content=clean_content,
+        tags=tags or [],
+        surprise_score=max(0.0, min(1.0, surprise_score)),
+    )
+
+    if prebuilt_pointer is not None:
+        mem.pointers.append(prebuilt_pointer.model_copy(update={"memory_id": mem.id}))
+    elif file_path is not None:
+        if start_line is None or end_line is None:
+            raise ValueError("附加原文指针时必须同时提供 start_line 与 end_line")
+        ptr = build_pointer(
+            mem.id,
+            file_path,
+            start_line,
+            end_line,
+            anchor_text=anchor_text,
+            base_dir=base_dir,
+            allow_outside_base=allow_outside_paths,
+        )
+        mem.pointers.append(ptr)
+    return mem
+
+
 class FocalEngine:
     """分层上下文与因果记忆调度引擎。"""
 
@@ -109,10 +243,20 @@ class FocalEngine:
         base_dir: str | Path | None = None,
         *,
         allow_outside_paths: bool = False,
+        create_if_missing: bool = True,
+        read_only: bool = False,
     ) -> None:
-        self.db = FocalDatabase(db_path)
+        self.db = FocalDatabase(db_path, create_if_missing=create_if_missing, read_only=read_only)
         self.base_dir = Path(base_dir).resolve() if base_dir else Path(db_path).resolve().parent
         self.allow_outside_paths = allow_outside_paths
+
+    @property
+    def db_identity(self) -> tuple[int, int] | None:
+        return self.db.file_identity
+
+    def verify_db_identity(self) -> None:
+        """校验数据库文件在多阶段操作期间未被外部删除或同路径替换。"""
+        self.db.verify_file_identity()
 
     def commit_memory(
         self,
@@ -128,6 +272,7 @@ class FocalEngine:
         start_line: int | None = None,
         end_line: int | None = None,
         anchor_text: str | None = None,
+        prebuilt_pointer: PointerRecord | None = None,
         parent_id: str | None = None,
         relation: EdgeRelation = EdgeRelation.RELATED_TO,
         rationale: str = "",
@@ -135,35 +280,22 @@ class FocalEngine:
         conn: Any = None,
     ) -> dict[str, Any]:
         """写入记忆节点（磁盘读取在写锁之外完成，支持复用外层事务或独立单事务原子提交）。"""
-        clean_title = title.strip()
-        clean_content = content.strip()
-        if not clean_title or not clean_content:
-            raise ValueError("记忆 title 与 content 均不可为空")
-
-        mem = MemoryRecord(
+        mem = prepare_commit_payload(
+            title=title,
+            content=content,
             project_id=project_id,
             tier=tier,
             kind=kind,
-            title=clean_title,
-            content=clean_content,
-            tags=tags or [],
-            surprise_score=max(0.0, min(1.0, surprise_score)),
+            tags=tags,
+            surprise_score=surprise_score,
+            file_path=file_path,
+            start_line=start_line,
+            end_line=end_line,
+            anchor_text=anchor_text,
+            prebuilt_pointer=prebuilt_pointer,
+            base_dir=self.base_dir,
+            allow_outside_paths=self.allow_outside_paths,
         )
-
-        # 文件 I/O 与哈希计算先于 SQLite 独占写锁执行
-        if file_path is not None:
-            if start_line is None or end_line is None:
-                raise ValueError("附加原文指针时必须同时提供 start_line 与 end_line")
-            ptr = build_pointer(
-                mem.id,
-                file_path,
-                start_line,
-                end_line,
-                anchor_text=anchor_text,
-                base_dir=self.base_dir,
-                allow_outside_base=self.allow_outside_paths,
-            )
-            mem.pointers.append(ptr)
 
         def _persist(tx_conn: Any) -> tuple[CausalEdgeRecord | None, list[ConflictRecord]]:
             edge_obj: CausalEdgeRecord | None = None
@@ -232,7 +364,8 @@ class FocalEngine:
         cand_text = f"{candidate.title} {candidate.content}"
         cand_lower = cand_text.lower()
         cand_has_marker = _has_marker(cand_lower)
-        cand_terms = _extract_terms(cand_text, candidate.tags)
+        cand_ascii = _extract_ascii_terms(cand_text, candidate.tags)
+        cand_cjk = _extract_cjk_chunks(cand_text, candidate.tags)
 
         conflicts: list[ConflictRecord] = []
         for pinned in pinned_nodes:
@@ -250,10 +383,11 @@ class FocalEngine:
             if not (cand_has_marker or pin_has_marker or opposite_polarity):
                 continue
 
-            pin_terms = _extract_terms(pin_text, pinned.tags)
-            overlap = cand_terms & pin_terms
-            threshold = 1 if (opposite_polarity and len(cand_terms & pin_terms) >= 1 and (set(candidate.tags) & set(pinned.tags))) else 2
-            if len(overlap) >= threshold:
+            pin_ascii = _extract_ascii_terms(pin_text, pinned.tags)
+            pin_cjk = _extract_cjk_chunks(pin_text, pinned.tags)
+            overlap_terms, overlap_weight = _compute_concept_overlap(cand_ascii, cand_cjk, pin_ascii, pin_cjk)
+            threshold = 1 if (opposite_polarity and overlap_weight >= 1 and (set(candidate.tags) & set(pinned.tags))) else 2
+            if overlap_weight >= threshold:
                 severity = (
                     ConflictSeverity.CRITICAL
                     if opposite_polarity and pinned.kind == MemoryKind.CONSTRAINT
@@ -265,7 +399,7 @@ class FocalEngine:
                     candidate_memory_id=candidate.id,
                     description=(
                         f"新记忆「{candidate.title}」与 L1 核心铁律「{pinned.title}」"
-                        f"在关键特征（{', '.join(sorted(overlap)[:4])}）上存在约束或极性冲突，请确认是否以新设定为准。"
+                        f"在关键特征（{', '.join(overlap_terms[:4])}）上存在约束或极性冲突，请确认是否以新设定为准。"
                     ),
                     severity=severity,
                 )
@@ -486,23 +620,37 @@ class FocalEngine:
             used_chars += est
             return entry
 
-        serialized_conflicts = []
-        for c in open_conflicts:
-            c_dict = c.model_dump()
-            est = len(c.description) + 40
-            if used_chars + est <= safe_max_chars or not serialized_conflicts:
-                serialized_conflicts.append(c_dict)
-                used_chars += est
-            else:
-                truncated = True
-                break
-
+        # 优先确保核心铁律（L1_PINNED）进入预算，防止大批量冲突告警将其挤出焦距
         serialized_l1 = []
         for m in l1_nodes:
             node = serialize_node(m, full=True, per_node_cap=600)
             if node is None:
                 break
             serialized_l1.append(node)
+
+        # 为冲突告警设定独立字符配额（严格不超过总预算 20% 且不超过剩余预算），首条超额时裁剪摘要避免挤占核心层
+        conflict_budget = safe_max_chars // 5
+        conflict_used = 0
+        serialized_conflicts = []
+        for c in open_conflicts:
+            c_dict = c.model_dump()
+            est = len(c.description) + 40
+            limit_for_item = min(safe_max_chars - used_chars, conflict_budget - conflict_used)
+            if est <= limit_for_item:
+                serialized_conflicts.append(c_dict)
+                used_chars += est
+                conflict_used += est
+            elif not serialized_conflicts and limit_for_item >= 48:
+                c_dict["description"] = _gist_preview(c.description, max_chars=limit_for_item - 40)
+                capped_est = len(c_dict["description"]) + 40
+                serialized_conflicts.append(c_dict)
+                used_chars += capped_est
+                conflict_used += capped_est
+                truncated = True
+                break
+            else:
+                truncated = True
+                break
 
         serialized_l2 = []
         for m in l2_nodes:
@@ -624,7 +772,14 @@ class FocalEngine:
             ],
         }
 
-    def hydrate_pointer(self, pointer_id: str, *, context_lines: int = 5) -> HydratedSnippet:
+    def hydrate_pointer(
+        self,
+        pointer_id: str,
+        *,
+        context_lines: int = 5,
+        max_lines: int = 200,
+        max_chars: int = 12000,
+    ) -> HydratedSnippet:
         """按指针将原文拉回高清层；仅在读取成功且记忆活跃时刷新热度并将 L3 升回 L2。"""
         ptr = self.db.get_pointer(pointer_id)
         if ptr is None:
@@ -636,6 +791,8 @@ class FocalEngine:
             context_lines=max(0, min(50, context_lines)),
             base_dir=self.base_dir,
             allow_outside_base=self.allow_outside_paths,
+            max_lines=max_lines,
+            max_chars=max_chars,
         )
         snippet = res[0] if isinstance(res, tuple) else res
 

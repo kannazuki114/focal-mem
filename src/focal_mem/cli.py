@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from focal_mem.models import EdgeRelation, MemoryKind, MemoryTier
 
@@ -23,14 +26,13 @@ def _ensure_utf8_stdio() -> None:
 
 
 def _resolve_paths(workspace: str | None, db: str | None) -> tuple[Path, Path]:
+    from focal_mem.workspace import assert_storage_path_safe
+
     raw_ws = workspace or os.environ.get("FOCAL_MEM_WORKSPACE") or "."
     base_dir = Path(raw_ws).resolve()
     raw_db = db or os.environ.get("FOCAL_MEM_DB")
-    if raw_db:
-        p = Path(raw_db)
-        db_path = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
-    else:
-        db_path = (base_dir / ".focal" / "focal.db").resolve()
+    db_path = Path(os.path.abspath(base_dir / (raw_db or ".focal/focal.db")))
+    assert_storage_path_safe(base_dir, db_path)
     return base_dir, db_path
 
 
@@ -39,6 +41,19 @@ def _get_engine(workspace: str | None, db: str | None):
 
     base_dir, db_path = _resolve_paths(workspace, db)
     return base_dir, db_path, FocalEngine(db_path, base_dir=base_dir)
+
+
+def _try_get_existing_engine(workspace: str | None, db: str | None):
+    from focal_mem.engine import FocalEngine
+
+    base_dir, db_path = _resolve_paths(workspace, db)
+    if not db_path.is_file():
+        return base_dir, db_path, None
+    return base_dir, db_path, FocalEngine(db_path, base_dir=base_dir, create_if_missing=False)
+
+
+def _default_global_legacy_db() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins" / "focal-mem" / "data" / "focal.db"
 
 
 def _parse_line_range(raw: str | None) -> tuple[int | None, int | None]:
@@ -70,11 +85,52 @@ def _read_stdin_json() -> dict[str, Any]:
         return {}
 
 
-def _extract_transcript_dialogue(transcript_path: str, cursor_file: Path, conv_id: str) -> str:
-    """逆向分块读取 JSONL 对话日志并结合游标增量抽取出自然语言对话文本，屏蔽工具源码与密钥噪音。"""
+_SKIP_STEP_MARKERS = (
+    "TOOL",
+    "FUNCTION",
+    "SYSTEM",
+    "DEVELOPER",
+    "CALL",
+    "THINKING",
+    "SIGNATURE",
+    "REASONING",
+)
+_TEXT_CONTAINER_KEYS = ("text", "content", "message", "userInput", "response", "parts", "delta", "payload")
+
+
+def _extract_nested_texts(node: Any, *, depth: int = 0) -> list[str]:
+    """递归提取嵌套 JSONL 消息树中的自然语言片段，自动忽略工具调用与推理签名块。"""
+    if depth > 8:
+        return []
+    if isinstance(node, str):
+        cleaned = node.strip()
+        return [cleaned[:500]] if cleaned else []
+    if isinstance(node, list):
+        out: list[str] = []
+        for item in node:
+            out.extend(_extract_nested_texts(item, depth=depth + 1))
+        return out
+    if isinstance(node, dict):
+        step_meta = f"{node.get('type') or ''} {node.get('role') or ''}".upper()
+        if any(skip in step_meta for skip in _SKIP_STEP_MARKERS):
+            return []
+        collected: list[str] = []
+        for key in _TEXT_CONTAINER_KEYS:
+            if key in node:
+                collected.extend(_extract_nested_texts(node[key], depth=depth + 1))
+        return collected
+    return []
+
+
+def _prepare_transcript_dialogue(
+    transcript_path: str,
+    cursor_file: Path,
+    conv_id: str,
+) -> tuple[str, Callable[[], None]]:
+    """增量抽取对话自然语言片段并返回延迟游标提交闭包，确保入队成功后再推进游标。"""
     tpath = Path(transcript_path)
     if not tpath.is_file():
-        return ""
+        return "", (lambda: None)
 
     cursors: dict[str, int] = {}
     if cursor_file.is_file():
@@ -86,11 +142,14 @@ def _extract_transcript_dialogue(transcript_path: str, cursor_file: Path, conv_i
             cursors = {}
 
     file_size = tpath.stat().st_size
-    last_offset = cursors.get(conv_id, 0)
+    resolved_transcript = os.path.normcase(str(tpath.resolve()))
+    path_digest = hashlib.sha1(resolved_transcript.encode("utf-8")).hexdigest()[:8]
+    cursor_key = f"{conv_id}|{path_digest}" if conv_id else ""
+    last_offset = cursors.get(cursor_key, 0)
     if last_offset < 0 or last_offset > file_size:
         last_offset = 0
     if last_offset == file_size:
-        return ""
+        return "", (lambda: None)
 
     # 限制单次最大回溯窗口为 64KB，避免超大文件阻塞 Hook 10s 超时
     start_offset = max(last_offset, file_size - 65536)
@@ -99,40 +158,66 @@ def _extract_transcript_dialogue(transcript_path: str, cursor_file: Path, conv_i
             f.seek(start_offset - 1)
             # 仅当切入点前一个字节不是换行符（确实落在了某行中间）时才跳过首段残行
             if f.read(1) != b"\n":
-                f.readline()
+                f.readline(file_size - start_offset)
         else:
             f.seek(0)
-        chunk = f.read()
+        chunk = f.read(max(0, file_size - f.tell()))
         new_offset = f.tell()
 
     extracted_lines: list[str] = []
-    for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
+    raw_lines = chunk.split(b"\n")
+    for index, raw_line in enumerate(raw_lines):
+        line = raw_line.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            if index == len(raw_lines) - 1:
+                # 最后一行可能仍在写入，下次从该行开头重新解析。
+                new_offset -= len(raw_line)
             continue
         if not isinstance(obj, dict):
             continue
 
-        # 兼容常见对话记录格式：跳过 tool 执行输出，只提炼用户/助手自然语言消息
-        step_type = str(obj.get("type") or obj.get("role") or "").upper()
-        if any(skip in step_type for skip in ("TOOL", "FUNCTION", "SYSTEM", "CALL")):
-            continue
-        for key in ("text", "content", "message", "userInput", "response"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                extracted_lines.append(val.strip()[:500])
-                break
+        # 兼容 Claude Code / Cursor / Codex 等嵌套对话格式：屏蔽工具与推理签名块，递归收集自然语言消息
+        fragments = _extract_nested_texts(obj)
+        if fragments:
+            extracted_lines.append(" ".join(dict.fromkeys(fragments))[:500])
 
-    if conv_id:
-        cursors[conv_id] = new_offset
-        cursor_file.parent.mkdir(parents=True, exist_ok=True)
-        cursor_file.write_text(json.dumps(cursors, ensure_ascii=False, indent=2), encoding="utf-8")
+    def _commit_cursor() -> None:
+        if not conv_id:
+            return
+        latest: dict[str, int] = {}
+        if cursor_file.is_file():
+            try:
+                loaded = json.loads(cursor_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    latest = {str(k): int(v) for k, v in loaded.items() if isinstance(v, int)}
+            except Exception:
+                latest = {}
+        latest[cursor_key] = new_offset
+        tmp_file: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=cursor_file.parent,
+                prefix=f".{cursor_file.name}.", suffix=".tmp", delete=False,
+            ) as staged:
+                tmp_file = Path(staged.name)
+                json.dump(latest, staged, ensure_ascii=False, indent=2)
+            os.replace(tmp_file, cursor_file)
+        finally:
+            if tmp_file is not None:
+                tmp_file.unlink(missing_ok=True)
 
-    return "\n".join(extracted_lines[-12:])
+    return "\n".join(extracted_lines[-12:]), _commit_cursor
+
+
+def _extract_transcript_dialogue(transcript_path: str, cursor_file: Path, conv_id: str) -> str:
+    """兼容旧调用签名：立即提交游标并返回抽取片段。"""
+    text, commit_cb = _prepare_transcript_dialogue(transcript_path, cursor_file, conv_id)
+    commit_cb()
+    return text
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -215,8 +300,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--allow-outside-paths",
         action="store_true",
-        help="允许通过绝对路径读写工作区外的原文指针（供全局跨项目插件使用）",
+        help="允许通过绝对路径读写工作区外的原文指针（兼容旧全局模式）",
     )
+    p_mcp.add_argument(
+        "--workspace-routing",
+        action="store_true",
+        help="开启全局动态工作区路由（按调用参数 workspace_path 将库自动落盘到各自项目 .focal/focal.db）",
+    )
+    p_mcp.add_argument(
+        "--allowed-roots",
+        default=None,
+        help="可选：以系统路径分隔符分隔的允许项目父目录白名单",
+    )
+
+    p_list_legacy = sub.add_parser("list-legacy", parents=[parent], help="只读查看旧版全局中央库中的历史项目清单")
+    p_list_legacy.add_argument("--from-db", default=None, help="旧全局数据库路径（默认探测全球插件 data/focal.db）")
+
+    p_mig = sub.add_parser("migrate-legacy", parents=[parent], help="将旧全局库中的单项目完整迁回该项目私有 .focal/focal.db")
+    p_mig.add_argument("--from-db", default=None, help="旧全局数据库路径（默认探测全局插件 data/focal.db）")
+    p_mig.add_argument("--legacy-project", default=None, help="旧库中的 project_id（留空时按当前 --workspace 自动推导）")
+    p_mig.add_argument("--target-project", default="default", help="迁入本地库后的命名空间（默认 default）")
 
     p_hook = sub.add_parser("hook", parents=[parent], help="处理客户端生命周期 Hook（从 stdin 读 JSON）")
     p_hook.add_argument("event", choices=["session-start", "stop"])
@@ -229,19 +332,180 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # mcp 分支优先于 _get_engine，保证环境变量兜底生效且不副作用建库
+    # mcp 与 legacy 分支优先于 _get_engine，保证环境变量生效且不副作用建库
     if args.command == "mcp":
         from focal_mem.mcp_server import run_stdio_server
 
+        roots = (
+            [r.strip() for r in str(args.allowed_roots).split(os.pathsep) if r.strip()]
+            if args.allowed_roots
+            else None
+        )
         run_stdio_server(
             workspace_dir=args.workspace,
             db_path=args.db,
             allow_outside_paths=True if args.allow_outside_paths else None,
+            workspace_routing=True if args.workspace_routing else None,
+            allowed_roots=roots,
         )
         return 0
 
     try:
-        base_dir, db_path, engine = _get_engine(args.workspace, args.db)
+        if args.command == "list-legacy":
+            from focal_mem.migration import list_legacy_projects
+
+            src_db = Path(args.from_db or args.db or _default_global_legacy_db())
+            projects = list_legacy_projects(src_db)
+            print(json.dumps({"from_db": str(src_db), "projects": projects}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "migrate-legacy":
+            from focal_mem.migration import derive_legacy_project_id, migrate_legacy_project
+
+            ws_raw = args.workspace or os.environ.get("FOCAL_MEM_WORKSPACE") or "."
+            ws_dir = Path(ws_raw).resolve()
+            src_db = Path(args.from_db or args.db or _default_global_legacy_db())
+            legacy_pid = args.legacy_project or derive_legacy_project_id(ws_dir)
+            rep = migrate_legacy_project(
+                src_db,
+                legacy_pid,
+                ws_dir,
+                target_project_id=args.target_project,
+            )
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "ingest":
+            from focal_mem.db import publish_staged_database, staged_database_path
+            from focal_mem.dreamer import FocalDreamer, chunk_file_for_ingest
+            from focal_mem.engine import FocalEngine
+
+            base_dir, db_path = _resolve_paths(args.workspace, args.db)
+            items_to_enqueue: list[dict[str, Any]] = []
+            if args.file:
+                raw_f = Path(args.file)
+                target = raw_f.resolve() if raw_f.is_absolute() else (base_dir / raw_f).resolve()
+                if not target.is_file():
+                    print(json.dumps({"error": f"目标文件不存在: {target}"}, ensure_ascii=False))
+                    return 1
+                items_to_enqueue = chunk_file_for_ingest(target, base_dir)
+            else:
+                text = (args.text or "").strip()
+                if not text:
+                    print(json.dumps({"error": "必须提供非空的 --file 或 --text"}, ensure_ascii=False))
+                    return 1
+                items_to_enqueue = [
+                    {
+                        "text": text,
+                        "source_uri": None,
+                        "start_line": None,
+                        "end_line": None,
+                        "title_hint": "",
+                    }
+                ]
+
+            def _run_ingest(target_engine: FocalEngine) -> dict[str, object]:
+                dreamer = FocalDreamer(target_engine)
+                tasks_enqueued: list[dict[str, Any]] = []
+                with target_engine.db.transaction() as tx_conn:
+                    for item in items_to_enqueue:
+                        task = dreamer.enqueue_observation(
+                            text=item["text"],
+                            project_id=args.project,
+                            source_uri=item["source_uri"],
+                            start_line=item["start_line"],
+                            end_line=item["end_line"],
+                            title_hint=item["title_hint"],
+                            conn=tx_conn,
+                        )
+                        tasks_enqueued.append(task.model_dump())
+                payload_out: dict[str, object] = {
+                    "enqueued": tasks_enqueued[0] if len(tasks_enqueued) == 1 else tasks_enqueued,
+                    "chunks_enqueued": len(tasks_enqueued),
+                }
+                if args.run:
+                    payload_out["dream_report"] = dreamer.run_cycle(project_id=args.project)
+                return payload_out
+
+            if db_path.is_file():
+                out = _run_ingest(FocalEngine(db_path, base_dir=base_dir, create_if_missing=False))
+            else:
+                published = False
+                with staged_database_path(base_dir, db_path) as stage_db:
+                    stage_engine = FocalEngine(stage_db, base_dir=base_dir, create_if_missing=True)
+                    out = _run_ingest(stage_engine)
+                    try:
+                        publish_staged_database(stage_engine.db, base_dir, db_path)
+                        published = True
+                    except FileExistsError:
+                        published = False
+                if not published:
+                    out = _run_ingest(FocalEngine(db_path, base_dir=base_dir, create_if_missing=False))
+
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+
+        # 纯读与整理命令若目标库尚不存在，严格复用缺库空契约且绝不副作用建空库
+        if args.command in {"status", "search", "hydrate", "dream", "export", "hook"}:
+            base_dir, db_path, existing_engine = _try_get_existing_engine(args.workspace, args.db)
+            if existing_engine is None:
+                from focal_mem.dreamer import empty_dream_report
+                from focal_mem.engine import FocalEngine, empty_bootstrap_pack, empty_graph_result
+
+                if args.command == "status":
+                    print(
+                        json.dumps(
+                            {
+                                "project_id": args.project,
+                                "db_path": str(db_path),
+                                "counts": {
+                                    "l1_pinned": 0,
+                                    "l2_gist": 0,
+                                    "l3_archive": 0,
+                                    "superseded_guardrails": 0,
+                                    "open_conflicts": 0,
+                                    "pending_dream_tasks": 0,
+                                },
+                                "open_conflicts": [],
+                                "l1_titles": [],
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                    return 0
+                if args.command == "search":
+                    print(
+                        json.dumps(
+                            empty_graph_result(
+                                args.query,
+                                depth=args.depth,
+                                include_superseded=args.include_superseded,
+                            ),
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                    return 0
+                if args.command == "hydrate":
+                    print(json.dumps({"error": f"未找到指针: {args.pointer_id}"}, ensure_ascii=False))
+                    return 1
+                if args.command == "dream":
+                    print(json.dumps(empty_dream_report(project_id=args.project), ensure_ascii=False, indent=2))
+                    return 0
+                if args.command == "export":
+                    pack = empty_bootstrap_pack(project_id=args.project)
+                    if args.format == "json":
+                        print(json.dumps(pack, ensure_ascii=False, indent=2))
+                    else:
+                        print(FocalEngine.format_snapshot_from_pack(pack))
+                    return 0
+                if args.command == "hook":
+                    print(json.dumps({"decision": "allow"}) if args.event == "stop" else "{}")
+                    return 0
+            engine = existing_engine
+        else:
+            base_dir, db_path, engine = _get_engine(args.workspace, args.db)
 
         if args.command == "init":
             from focal_mem.adapters import generate_client_adapter
@@ -341,53 +605,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(res.model_dump_json(indent=2))
             return 0
 
-        if args.command == "ingest":
-            from focal_mem.dreamer import FocalDreamer
-
-            dreamer = FocalDreamer(engine)
-            text = (args.text or "").strip()
-            source_uri: str | None = None
-            start_line: int | None = None
-            end_line: int | None = None
-            title_hint = ""
-
-            if args.file:
-                raw_f = Path(args.file)
-                target = raw_f.resolve() if raw_f.is_absolute() else (base_dir / raw_f).resolve()
-                if not target.is_file():
-                    print(json.dumps({"error": f"目标文件不存在: {target}"}, ensure_ascii=False))
-                    return 1
-                content_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-                text = "\n".join(content_lines).strip()
-                if not text:
-                    print(json.dumps({"error": f"目标文件为空，未入队: {target}"}, ensure_ascii=False))
-                    return 1
-                try:
-                    source_uri = target.relative_to(base_dir).as_posix()
-                except ValueError:
-                    source_uri = str(target)
-                start_line = 1
-                end_line = max(1, len(content_lines))
-                title_hint = target.stem
-
-            if not text:
-                print(json.dumps({"error": "必须提供非空的 --file 或 --text"}, ensure_ascii=False))
-                return 1
-
-            task = dreamer.enqueue_observation(
-                text=text,
-                project_id=args.project,
-                source_uri=source_uri,
-                start_line=start_line,
-                end_line=end_line,
-                title_hint=title_hint,
-            )
-            out: dict[str, object] = {"enqueued": task.model_dump()}
-            if args.run:
-                out["dream_report"] = dreamer.run_cycle(project_id=args.project)
-            print(json.dumps(out, ensure_ascii=False, indent=2))
-            return 0
-
         if args.command == "dream":
             from focal_mem.dreamer import FocalDreamer
 
@@ -438,9 +655,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 conv_id = str(payload.get("conversationId") or "default")
 
                 dialogue_slice = ""
+                commit_cursor: Callable[[], None] = lambda: None
                 if isinstance(transcript_path, str) and transcript_path.strip():
                     cursor_file = db_path.parent / "hook_cursors.json"
-                    dialogue_slice = _extract_transcript_dialogue(transcript_path, cursor_file, conv_id)
+                    dialogue_slice, commit_cursor = _prepare_transcript_dialogue(
+                        str(base_dir / transcript_path), cursor_file, conv_id
+                    )
 
                 snippet = "\n".join(part for part in (last_input, dialogue_slice) if part).strip()
                 if snippet:
@@ -450,10 +670,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         project_id=args.project,
                         title_hint=f"会话切片: {last_input[:24]}" if last_input else "会话增量切片",
                     )
+                    engine.verify_db_identity()
+                    commit_cursor()
                 print(json.dumps({"decision": "allow"}))
                 return 0
 
-    except (ValueError, FileNotFoundError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False))
         return 1
 

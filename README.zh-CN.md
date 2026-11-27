@@ -76,6 +76,9 @@ uv run focal --workspace /path/to/your/project init --client generic
 
 # 若需提交配置至团队仓库，追加 --portable 生成不含本机绝对路径的可移植配置
 uv run focal --workspace /path/to/your/project init --client antigravity --portable
+
+# 或者作为全局动态路由 MCP 服务运行（通过 workspace_path 按项目懒建并落盘至各自 .focal/focal.db）
+uv run focal mcp --workspace-routing
 ```
 
 ---
@@ -113,26 +116,35 @@ uv run focal dream
 
 # 导出纯净 Markdown 上下文交接快照（可复制粘贴至任意网页版 AI）
 uv run focal export --snapshot
+
+# 查看或迁移旧版全局中央库中的历史项目到对应工作区 .focal/focal.db
+uv run focal list-legacy
+uv run focal --workspace /path/to/your/project migrate-legacy
 ```
 
 ---
 
 ## MCP 工具与资源列表
 
-通过标准 `stdio`（`focal mcp`）向任意支持 MCP 的客户端暴露以下工具与资源：
+通过标准 `stdio`（`focal mcp`，全局插件可传 `focal mcp --workspace-routing`）向任意支持 MCP 的客户端暴露以下工具与资源：
 
 | 工具 / 资源 | 功能说明 |
 | :--- | :--- |
-| `memory_bootstrap` | 开局对焦：拉取全部 `L1_PINNED` 核心铁律、未决冲突告警、预算受控的 `L2_GIST` 摘要卡及废案禁区。 |
+| `memory_bootstrap` | 开局对焦：拉取全部 `L1_PINNED` 核心铁律、未决冲突告警、预算受控的 `L2_GIST` 摘要卡及废案禁区（目标未建库时零副作用返回空结构）。 |
 | `graph_query` | 混合全文 + N 跳因果图谱检索，仅返回精简节点和指针索引，不注入大段原文。 |
-| `pointer_hydrate` | 顺指针拉回磁盘原文切片（自动触发行号漂移自愈），并刷新热点与将归档 L3 记忆升回 L2。 |
-| `memory_commit` | 写入新记忆节点，可选挂接原文指针、因果父节点并执行 L1 冲突初筛。 |
+| `pointer_hydrate` | 顺指针拉回磁盘原文切片（支持漂移/段落伸缩自愈及输出上限防撑爆），并刷新热点与将归档 L3 记忆升回 L2。 |
+| `memory_commit` | 写入新记忆节点，可选挂接原文指针、因果父节点并执行 L1 冲突初筛（首次写入时懒建 `<workspace_path>/.focal/focal.db`）。 |
+| `memory_pin` | 将已有记忆升格并钉死为 `L1_PINNED` 核心铁律，自动检测 L1 冲突。 |
+| `memory_forget` | 主动遗忘无效噪音或废弃记忆（踢出默认召回并联动清理关联未决冲突）。 |
+| `memory_ingest` | 投递原始文本或按标题/段落自动分块后的项目文件进入微睡眠队列（支持可选立即整理）。 |
 | `memory_supersede` | 主动遗忘阀：原子废止旧结论、关闭残余幽灵冲突并关联替代节点。 |
 | `memory_resolve_conflict` | 将指定冲突告警标记为 `resolved` 或 `dismissed`。 |
-| `dream_consolidate` | 手动触发微睡眠周期：消费异步队列、去重合并、热度降级与全库活跃指针体检。 |
+| `dream_consolidate` | 手动触发微睡眠周期（支持 `max_tasks` 分批防超时，默认 10 条）：去重保留热度遗产、热度降级与全库活跃指针体检。 |
 | `memory_export_snapshot` | 生成纯净 Markdown 跨会话交接快照。 |
-| `focal://l1-pinned` | 暴露默认项目快照的 MCP Resource（`text/markdown`）。 |
-| `focal://snapshot/{project_id}` | 支持多项目命名空间的 MCP Resource 资源模板。 |
+| `focal://l1-pinned` | 暴露固定模式下默认项目快照的 MCP Resource（`text/markdown`）。 |
+| `focal://snapshot/{project_id}` | 支持固定模式下多项目命名空间的 MCP Resource 资源模板。 |
+
+> 全部 11 个 MCP 工具在动态模式（`--workspace-routing` 或 `FOCAL_MEM_WORKSPACE_ROUTING=1`）下都要求传入项目绝对根目录 `workspace_path`，固定模式可省略。动态模式下，工具路由到 `<workspace_path>/.focal/focal.db`，仅写入类操作（`memory_commit` / `memory_ingest`）在校验通过后懒建项目数据库。
 
 ---
 

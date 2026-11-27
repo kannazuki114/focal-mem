@@ -92,6 +92,7 @@ class PointerRecord(BaseModel):
     end_line: int = Field(ge=1)
     anchor_text: str = ""
     anchor_offset: int = Field(default=0, ge=0)
+    tail_anchor: str = ""
     snippet_hash: str = ""
     verified_at: str = Field(default_factory=utc_now_iso)
 
@@ -195,4 +196,5 @@ class HydratedSnippet(BaseModel):
     context_end_line: int
     content: str
     healed: bool = False
+    truncated: bool = False
     status_note: str = "ok"
