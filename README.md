@@ -81,6 +81,8 @@ uv run focal --workspace /path/to/your/project init --client antigravity --porta
 uv run focal mcp --workspace-routing
 ```
 
+> **Note**: Running single-project setup (`focal init --client ...`) initializes `.focal/focal.db` and activates hooks immediately. When using `--workspace-routing` with lazy hooks, a fresh project remains untouched until its first write (`memory_commit`, `memory_ingest`, or `focal commit`) against the actual project root you open in your IDE.
+
 ---
 
 ## CLI Usage

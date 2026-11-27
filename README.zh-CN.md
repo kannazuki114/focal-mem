@@ -81,6 +81,8 @@ uv run focal --workspace /path/to/your/project init --client antigravity --porta
 uv run focal mcp --workspace-routing
 ```
 
+> **提示**：使用单项目接入命令（`focal init --client ...`）会立即初始化 `.focal/focal.db` 并激活 Hook 闭环；若仅启用 `--workspace-routing` 全局动态路由且配合懒加载 Hook，每个新项目需至少通过 `memory_commit`、`memory_ingest` 或 `focal commit` 写入首条记忆后，全局 Hook 的开局注入与收尾自动抓取才会对该目录激活（请以实际打开的仓库根目录作为 `workspace_path`）。
+
 ---
 
 ## CLI 常用命令

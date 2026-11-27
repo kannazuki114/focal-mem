@@ -1109,3 +1109,19 @@ def test_turn5_cli_hooks_route_by_nested_cwd_and_trim_transcript(
     assert other_engine.db.list_pending_dream_tasks() == []
     assert not (other_engine.db.db_path.parent / cursor.name).exists()
     assert not (isolated_hook_cwd / ".focal").exists()
+
+
+def test_cli_hook_accepts_utf8_bom_stdin_payload(
+    tmp_path: Path, isolated_hook_cwd: Path, monkeypatch, capsys,
+) -> None:
+    """Windows 终端管道传入带 UTF-8 BOM 的 Hook JSON 时仍可正确路由并注入快照。"""
+    project = tmp_path / "bom-project"
+    project.mkdir()
+    engine = FocalEngine(project / ".focal" / "focal.db", base_dir=project)
+    engine.commit_memory(title="BOM 兼容铁律", content="解析 Hook JSON 时需自动剥离 UTF-8 BOM", tier=MemoryTier.L1_PINNED)
+
+    bom_payload = "\ufeff" + json.dumps({"workspacePaths": [str(project)]})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(bom_payload))
+    assert main(["hook", "session-start"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "BOM 兼容铁律" in out["injectSteps"][0]["systemMessage"]["systemMessage"]

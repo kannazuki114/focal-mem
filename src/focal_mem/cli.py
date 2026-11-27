@@ -79,7 +79,7 @@ def _read_stdin_json() -> dict[str, Any]:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        raw = sys.stdin.read().strip()
+        raw = sys.stdin.read().lstrip("\ufeff").strip()
         if not raw:
             return {}
         parsed = json.loads(raw)
