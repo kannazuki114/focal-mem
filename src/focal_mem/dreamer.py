@@ -1,0 +1,653 @@
+"""微睡眠后台整理引擎（Dreamer）：支持本地启发式与多协议轻量 LLM 双模离线整理。"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from focal_mem.engine import FocalEngine
+from focal_mem.models import (
+    ConflictRecord,
+    ConflictSeverity,
+    ConflictStatus,
+    DreamTaskRecord,
+    DreamTaskStatus,
+    MemoryKind,
+    MemoryRecord,
+    MemoryStatus,
+    MemoryTier,
+    utc_now_iso,
+)
+from focal_mem.pointer import _read_lines, _read_pointer_impl, resolve_uri
+
+logger = logging.getLogger(__name__)
+
+_NUM_RE = re.compile(r"\d+(?:\.\d+)*")
+_NEGATION_TOKENS = (
+    "启用", "禁用", "开启", "关闭", "允许", "禁止", "必须", "不可", "不再", "取消",
+    "enable", "disable", "allow", "forbid", "must", "never", "no", "not",
+)
+_HEURISTIC_ZH_KWS = ("必须", "禁止", "决定", "采用", "改为", "改成", "设定", "规则")
+_HEURISTIC_EN_RE = re.compile(r"\b(constraint|decision|must|never|forbid|always|avoid)\b", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+
+def _extract_semantic_guards(text: str) -> tuple[tuple[str, ...], set[str]]:
+    """有序提取数字/版本号（保留重复与先后顺序）与极性关键词，防止去重误合并。"""
+    nums = tuple(_NUM_RE.findall(text))
+    low = text.lower()
+    polarities: set[str] = set()
+    for tok in _NEGATION_TOKENS:
+        if tok.isascii():
+            if re.search(rf"\b{re.escape(tok)}\b", low):
+                polarities.add(tok)
+        elif tok in low:
+            polarities.add(tok)
+    return nums, polarities
+
+
+def _clean_json_text(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped.startswith("```"):
+        stripped = _CODE_FENCE_RE.sub("", stripped).strip()
+    return stripped
+
+
+@dataclass(slots=True)
+class DreamerConfig:
+    """微睡眠整理器可选外部小模型配置，支持 OpenAI-compatible 与原生 Gemini REST。"""
+
+    api_key: str | None = None
+    base_url: str = "https://api.openai.com/v1"
+    model: str = "gpt-4o-mini"
+    provider: str = "auto"
+    timeout_seconds: float = 20.0
+
+    def __post_init__(self) -> None:
+        cleaned_url = (self.base_url or "").strip().rstrip("/")
+        self.base_url = cleaned_url or "https://api.openai.com/v1"
+        self.provider = (self.provider or "auto").strip().lower()
+
+    def resolved_provider(self) -> str:
+        if self.provider in {"gemini", "openai"}:
+            return self.provider
+        if "generativelanguage.googleapis.com" in self.base_url.lower() or self.model.lower().startswith("gemini"):
+            return "gemini"
+        return "openai"
+
+    @classmethod
+    def from_env(cls) -> DreamerConfig:
+        gemini_key = os.environ.get("GEMINI_API_KEY")
+        focal_key = os.environ.get("FOCAL_LLM_API_KEY")
+        openai_key = os.environ.get("OPENAI_API_KEY")
+        raw_provider = (os.environ.get("FOCAL_LLM_PROVIDER") or "auto").strip().lower()
+        explicit_url = os.environ.get("FOCAL_LLM_BASE_URL")
+        explicit_model = os.environ.get("FOCAL_LLM_MODEL")
+
+        if raw_provider == "gemini":
+            chosen_provider = "gemini"
+        elif raw_provider == "openai":
+            chosen_provider = "openai"
+        elif explicit_url and "generativelanguage.googleapis.com" in explicit_url.lower():
+            chosen_provider = "gemini"
+        elif explicit_model and explicit_model.lower().startswith("gemini") and not openai_key and not focal_key:
+            chosen_provider = "gemini"
+        elif not focal_key and not openai_key and gemini_key:
+            chosen_provider = "gemini"
+        else:
+            chosen_provider = "openai"
+
+        if chosen_provider == "gemini":
+            api_key = focal_key or gemini_key
+            default_url = "https://generativelanguage.googleapis.com/v1beta"
+            default_model = "gemini-2.5-flash"
+        else:
+            api_key = focal_key or openai_key
+            default_url = "https://api.openai.com/v1"
+            default_model = "gpt-4o-mini"
+
+        return cls(
+            api_key=api_key,
+            base_url=explicit_url if explicit_url is not None else default_url,
+            model=explicit_model if explicit_model is not None else default_model,
+            provider=raw_provider,
+        )
+
+
+class FocalDreamer:
+    """空闲时段异步整理器：任务抢占与恢复、去重合并、冲突嗅探、热度降级与批量指针体检。"""
+
+    def __init__(self, engine: FocalEngine, config: DreamerConfig | None = None) -> None:
+        self.engine = engine
+        self.db = engine.db
+        self.config = config or DreamerConfig.from_env()
+
+    def enqueue_observation(
+        self,
+        *,
+        text: str,
+        project_id: str = "default",
+        source_uri: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        title_hint: str = "",
+    ) -> DreamTaskRecord:
+        """极速入队观察文本（供 Hook 或后台观察器 <50ms 调用，不阻塞前台）。"""
+        task = DreamTaskRecord(
+            project_id=project_id,
+            event_type="observation",
+            payload={
+                "text": text,
+                "source_uri": source_uri,
+                "start_line": start_line,
+                "end_line": end_line,
+                "title_hint": title_hint,
+            },
+        )
+        return self.db.enqueue_dream_task(task)
+
+    def _call_light_llm(
+        self,
+        text: str,
+        pinned_summaries: list[str],
+        *,
+        client: httpx.Client | None = None,
+    ) -> dict[str, Any] | None:
+        """调用轻量 LLM 抽取摘要与冲突；兼容 Gemini/OpenAI 协议、结构校验与降级重试。"""
+        if not self.config.api_key:
+            return None
+
+        system_prompt = (
+            "你是一个上下文记忆整理助手。请从给定交互草稿中提炼高价值结论，并检测是否与既有核心铁律冲突。"
+            "严格返回 JSON 对象，字段包括: "
+            "items (数组，元素含 title, content, kind[constraint|decision|fact|entity], surprise[0-1]), "
+            "conflicts (数组，元素含 pinned_id_or_title, description)。不要输出多余文本。"
+        )
+        user_prompt = (
+            "【既有 L1 核心铁律】\n"
+            + ("\n".join(f"- {s}" for s in pinned_summaries) if pinned_summaries else "（无）")
+            + f"\n\n【待整理新观察内容】\n{text[:4000]}"
+        )
+
+        owns_client = client is None
+        http = client or httpx.Client(timeout=self.config.timeout_seconds)
+        try:
+            provider = self.config.resolved_provider()
+            raw_content: str
+            if provider == "gemini":
+                url = f"{self.config.base_url}/models/{self.config.model}:generateContent"
+                resp = http.post(
+                    url,
+                    headers={"x-goog-api-key": self.config.api_key},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                raw_content = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+            else:
+                url = f"{self.config.base_url}/chat/completions"
+                headers = {"Authorization": f"Bearer {self.config.api_key}"}
+                payload: dict[str, Any] = {
+                    "model": self.config.model,
+                    "temperature": 0.1,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                resp = http.post(url, headers=headers, json=payload)
+                if resp.status_code == 400:
+                    # 兼容不支持 response_format 或 temperature 的推理模型与中转端点
+                    fallback_payload = {
+                        "model": self.config.model,
+                        "messages": payload["messages"],
+                    }
+                    resp = http.post(url, headers=headers, json=fallback_payload)
+                resp.raise_for_status()
+                msg_content = resp.json()["choices"][0]["message"]["content"]
+                if isinstance(msg_content, list):
+                    raw_content = "".join(
+                        str(part.get("text", "")) for part in msg_content if isinstance(part, dict)
+                    )
+                else:
+                    raw_content = str(msg_content)
+
+            parsed = json.loads(_clean_json_text(raw_content))
+            if not isinstance(parsed, dict):
+                logger.warning("LLM 返回非 dict JSON 结构，已降级到本地规则提取")
+                return None
+            return parsed
+        except Exception as exc:
+            logger.warning("LLM 微睡眠调用失败 (%s)，已安全降级: %s", type(exc).__name__, exc)
+            return None
+        finally:
+            if owns_client:
+                http.close()
+
+    def _heuristic_extract(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """零外部 API 时的本地规则抽取（英文词边界匹配），自动过滤空文本与 null 值。"""
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return []
+
+        title_hint = str(payload.get("title_hint") or "").strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return []
+
+        key_lines = [
+            ln
+            for ln in lines
+            if any(kw in ln for kw in _HEURISTIC_ZH_KWS) or _HEURISTIC_EN_RE.search(ln)
+        ]
+        summary_lines = key_lines[:5] if key_lines else lines[:3]
+        summary_text = "；".join(summary_lines)
+        if len(summary_text) > 360:
+            summary_text = summary_text[:357] + "..."
+
+        derived_title = title_hint or (summary_lines[0][:32] if summary_lines else "微睡眠观察摘要")
+        kind = MemoryKind.DECISION.value if key_lines else MemoryKind.EPISODIC.value
+        surprise = 0.72 if key_lines else 0.45
+
+        return [
+            {
+                "title": derived_title,
+                "content": summary_text,
+                "kind": kind,
+                "surprise": surprise,
+            }
+        ]
+
+    def _deduplicate_l2(self, project_id: str) -> int:
+        """合并高度重复的 L2 记忆：带数值/极性防误伤护栏、长度/quick_ratio 剪枝与因果边重定向。"""
+        l2_nodes = self.db.list_memories(
+            project_id=project_id,
+            tiers=[MemoryTier.L2_GIST],
+            statuses=[MemoryStatus.ACTIVE],
+            limit=500,
+        )
+        l2_nodes.sort(key=lambda m: (m.surprise_score, m.updated_at), reverse=True)
+
+        sigs = [" ".join(f"{m.title} {m.content}".split()) for m in l2_nodes]
+        guards = [_extract_semantic_guards(s) for s in sigs]
+
+        merged_count = 0
+        dropped_ids: set[str] = set()
+
+        for i, keeper in enumerate(l2_nodes):
+            if keeper.id in dropped_ids:
+                continue
+            keeper_sig = sigs[i]
+            keeper_len = len(keeper_sig)
+            keeper_nums, keeper_pols = guards[i]
+            matcher = difflib.SequenceMatcher(None, keeper_sig, "")
+
+            for j in range(i + 1, len(l2_nodes)):
+                dup = l2_nodes[j]
+                if dup.id in dropped_ids or dup.kind != keeper.kind:
+                    continue
+
+                dup_nums, dup_pols = guards[j]
+                if keeper_nums != dup_nums or keeper_pols != dup_pols:
+                    continue
+
+                dup_sig = sigs[j]
+                dup_len = len(dup_sig)
+                if keeper_len == 0 or dup_len == 0:
+                    continue
+                if (2.0 * min(keeper_len, dup_len) / (keeper_len + dup_len)) < 0.86:
+                    continue
+
+                matcher.set_seq2(dup_sig)
+                if matcher.real_quick_ratio() < 0.86 or matcher.quick_ratio() < 0.86:
+                    continue
+                if matcher.ratio() < 0.86:
+                    continue
+
+                with self.db.transaction() as conn:
+                    # 写事务内复核最新状态与内容，防止并发 pin_memory 或更新引发误删
+                    fresh_keeper = self.db.get_memory(keeper.id, conn=conn)
+                    fresh_dup = self.db.get_memory(dup.id, conn=conn)
+                    if (
+                        fresh_keeper is None
+                        or fresh_dup is None
+                        or fresh_keeper.tier != MemoryTier.L2_GIST
+                        or fresh_keeper.status != MemoryStatus.ACTIVE
+                        or fresh_dup.tier != MemoryTier.L2_GIST
+                        or fresh_dup.status != MemoryStatus.ACTIVE
+                    ):
+                        continue
+
+                    existing_ptr_keys = {(p.uri, p.start_line, p.end_line) for p in fresh_keeper.pointers}
+                    redundant_ptr_ids: list[str] = []
+                    for ptr in fresh_dup.pointers:
+                        key = (ptr.uri, ptr.start_line, ptr.end_line)
+                        if key not in existing_ptr_keys:
+                            self.db.reassign_pointer(ptr.id, fresh_keeper.id, conn=conn)
+                            existing_ptr_keys.add(key)
+                        else:
+                            redundant_ptr_ids.append(ptr.id)
+                    if redundant_ptr_ids:
+                        self.db.delete_pointers(redundant_ptr_ids, conn=conn)
+
+                    merged_tags = list(dict.fromkeys([*fresh_keeper.tags, *fresh_dup.tags]))
+                    if merged_tags != fresh_keeper.tags:
+                        self.db.update_memory(fresh_keeper.id, tags=merged_tags, conn=conn)
+
+                    self.db.redirect_edges(fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn)
+                    self.db.update_memory(
+                        fresh_dup.id,
+                        status=MemoryStatus.FORGOTTEN,
+                        decay_score=0.0,
+                        valid_to=utc_now_iso(),
+                        conn=conn,
+                    )
+                    self.db.resolve_conflicts_for_memory(fresh_dup.id, status=ConflictStatus.DISMISSED, conn=conn)
+
+                keeper = self.db.get_memory(keeper.id) or keeper
+                dropped_ids.add(dup.id)
+                merged_count += 1
+
+        return merged_count
+
+    def _audit_pointers(self, project_id: str) -> dict[str, int]:
+        """按物理文件分组缓存内容批量体检活跃指针，在单一事务内回写修复结果并隔离单条错误。"""
+        pointers = self.db.list_all_pointers(project_id=project_id, active_only=True)
+        checked = 0
+        healed = 0
+        missing = 0
+        drifted_unverified = 0
+        errors = 0
+
+        file_cache: dict[Path, list[str] | None] = {}
+        pending_updates: list[tuple[str, int, int, str, int]] = []
+
+        for ptr in pointers:
+            if ptr.source_type != "file":
+                continue
+            checked += 1
+            try:
+                target = resolve_uri(
+                    ptr.uri,
+                    self.engine.base_dir,
+                    allow_outside_base=self.engine.allow_outside_paths,
+                )
+                if target not in file_cache:
+                    file_cache[target] = _read_lines(target) if target.is_file() else None
+
+                cached_lines = file_cache[target]
+                res, update_tuple = _read_pointer_impl(
+                    self.db,
+                    ptr,
+                    context_lines=0,
+                    base_dir=self.engine.base_dir,
+                    allow_outside_base=self.engine.allow_outside_paths,
+                    defer_write=True,
+                    cached_lines=cached_lines,
+                )
+                if res.healed and update_tuple is not None:
+                    eff_start, eff_end, new_hash, new_offset = update_tuple
+                    pending_updates.append((ptr.id, eff_start, eff_end, new_hash, new_offset))
+                    healed += 1
+                elif res.status_note.startswith("missing_file"):
+                    missing += 1
+                elif res.status_note == "drifted_unverified":
+                    drifted_unverified += 1
+            except Exception as exc:
+                errors += 1
+                logger.warning("指针体检异常 (%s): %s", ptr.id, exc)
+
+        if pending_updates:
+            with self.db.transaction() as conn:
+                for ptr_id, s_ln, e_ln, h_val, off in pending_updates:
+                    self.db.update_pointer_location(
+                        ptr_id, s_ln, e_ln, h_val, anchor_offset=off, conn=conn
+                    )
+
+        return {
+            "checked": checked,
+            "healed": healed,
+            "missing": missing,
+            "drifted_unverified": drifted_unverified,
+            "errors": errors,
+        }
+
+    def run_cycle(
+        self,
+        *,
+        project_id: str = "default",
+        half_life_hours: float = 72.0,
+        demote_threshold: float = 0.25,
+    ) -> dict[str, Any]:
+        """执行一次完整的微睡眠整理周期（连接复用、连续网络熔断、指针容错降级与精准冲突关联）。"""
+        claimed_tasks = self.db.claim_pending_dream_tasks(project_id=project_id, limit=50)
+        pinned = self.db.list_memories(
+            project_id=project_id,
+            tiers=[MemoryTier.L1_PINNED],
+            statuses=[MemoryStatus.ACTIVE],
+            limit=200,
+        )
+        pinned_summaries = [f"[{m.id}] {m.title}: {m.content}" for m in pinned]
+        pinned_by_id = {m.id: m for m in pinned}
+        pinned_by_title = {m.title.strip(): m for m in pinned}
+
+        ingested = 0
+        new_conflicts = 0
+        failed_tasks = 0
+        llm_fallbacks = 0
+        any_llm_used = False
+        consecutive_llm_failures = 0
+        circuit_open = False
+
+        http_client = httpx.Client(timeout=self.config.timeout_seconds) if self.config.api_key else None
+        try:
+            for task in claimed_tasks:
+                try:
+                    text = str(task.payload.get("text") or "").strip()
+                    llm_res: dict[str, Any] | None = None
+                    if text and self.config.api_key and not circuit_open:
+                        llm_res = self._call_light_llm(text, pinned_summaries, client=http_client)
+                        if llm_res is None:
+                            llm_fallbacks += 1
+                            consecutive_llm_failures += 1
+                            if consecutive_llm_failures >= 3:
+                                circuit_open = True
+                                logger.warning("连续 %d 次 LLM 调用失败，本周期触发熔断降级至启发式整理", consecutive_llm_failures)
+                        else:
+                            consecutive_llm_failures = 0
+
+                    raw_items = llm_res.get("items") if isinstance(llm_res, dict) else None
+                    usable_items = (
+                        [
+                            it
+                            for it in raw_items
+                            if isinstance(it, dict) and str(it.get("content") or "").strip()
+                        ]
+                        if isinstance(raw_items, list)
+                        else []
+                    )
+                    # 若 LLM 返回非空列表但没有任何有效 content 项，视作畸形响应并降级至启发式提取
+                    task_llm_used = isinstance(raw_items, list) and (len(raw_items) == 0 or len(usable_items) > 0)
+                    if task_llm_used:
+                        any_llm_used = True
+                        extracted_items = usable_items
+                    else:
+                        if isinstance(raw_items, list) and len(raw_items) > 0:
+                            llm_fallbacks += 1
+                            logger.warning("LLM 返回非空 items 但缺少可用 content 字段，已降级启发式提取")
+                        extracted_items = self._heuristic_extract(task.payload)
+
+                    source_uri = task.payload.get("source_uri")
+                    start_line = task.payload.get("start_line")
+                    end_line = task.payload.get("end_line")
+
+                    # 先在事务外准备合法可提交负载与降级（不把磁盘 I/O 放进写锁中）
+                    prepared_commits: list[dict[str, Any]] = []
+                    for item in extracted_items:
+                        raw_content = str(item.get("content") or "").strip()
+                        if not raw_content:
+                            continue
+                        raw_title = str(item.get("title") or "").strip() or raw_content[:32]
+                        raw_kind = str(item.get("kind") or "fact").lower()
+                        kind = MemoryKind(raw_kind) if raw_kind in {k.value for k in MemoryKind} else MemoryKind.FACT
+                        try:
+                            surprise = max(
+                                0.0,
+                                min(
+                                    1.0,
+                                    float(item.get("surprise", 0.5) if item.get("surprise") is not None else 0.5),
+                                ),
+                            )
+                        except (TypeError, ValueError):
+                            surprise = 0.5
+
+                        commit_kwargs: dict[str, Any] = {
+                            "title": raw_title,
+                            "content": raw_content,
+                            "project_id": project_id,
+                            "tier": MemoryTier.L2_GIST,
+                            "kind": kind,
+                            "surprise_score": surprise,
+                            "check_conflicts": not task_llm_used,
+                        }
+                        if source_uri and start_line and end_line:
+                            try:
+                                # 预检指针有效性（如文件被删或越界提前降级纯文本）
+                                from focal_mem.pointer import build_pointer
+
+                                build_pointer(
+                                    "probe",
+                                    str(source_uri),
+                                    int(start_line),
+                                    int(end_line),
+                                    base_dir=self.engine.base_dir,
+                                    allow_outside_base=self.engine.allow_outside_paths,
+                                )
+                                commit_kwargs.update(
+                                    {
+                                        "file_path": str(source_uri),
+                                        "start_line": int(start_line),
+                                        "end_line": int(end_line),
+                                    }
+                                )
+                            except (FileNotFoundError, ValueError) as ptr_err:
+                                logger.warning("观察指针已失效 (%s)，降级为纯文本记忆入库: %s", source_uri, ptr_err)
+                                commit_kwargs["content"] = f"{raw_content}\n[原关联路径: {source_uri}]"
+                        prepared_commits.append(commit_kwargs)
+
+                    # 在单一事务中原子写入所有提取记忆、精确关联冲突并校验任务租约代数
+                    task_ingested = 0
+                    task_conflicts = 0
+                    with self.db.transaction() as tx_conn:
+                        created_ids: list[str] = []
+                        created_by_title: dict[str, str] = {}
+                        for ck in prepared_commits:
+                            res = self.engine.commit_memory(**ck, conn=tx_conn)
+                            cid = res["memory"]["id"]
+                            created_ids.append(cid)
+                            created_by_title[ck["title"]] = cid
+                            task_ingested += 1
+                            task_conflicts += len(res["conflicts"])
+
+                        if task_llm_used and isinstance(llm_res, dict):
+                            raw_confs = llm_res.get("conflicts") or []
+                            if isinstance(raw_confs, list):
+                                for conf in raw_confs:
+                                    if not isinstance(conf, dict):
+                                        continue
+                                    ref = str(
+                                        conf.get("pinned_id_or_title") or conf.get("pinned_title") or ""
+                                    ).strip()
+                                    cleaned_ref = re.sub(r"^\[([^\]]+)\]\s*", r"\1", ref)
+                                    target_pin = (
+                                        pinned_by_id.get(cleaned_ref)
+                                        or pinned_by_title.get(ref)
+                                        or pinned_by_title.get(re.sub(r"^\[[^\]]+\]\s*", "", ref).strip())
+                                    )
+                                    if target_pin is None:
+                                        logger.warning("LLM 返回冲突未能匹配到精确 L1 节点 (%s)，已忽略防错绑", ref)
+                                        continue
+                                    desc = str(conf.get("description") or "").strip()
+                                    if not desc:
+                                        continue
+
+                                    # 仅在显式提供合法 item_index 或匹配 candidate_title 时绑定，否则保持 None 防错绑
+                                    cand_id: str | None = None
+                                    raw_idx = conf.get("item_index")
+                                    if isinstance(raw_idx, int) and 0 <= raw_idx < len(created_ids):
+                                        cand_id = created_ids[raw_idx]
+                                    elif isinstance(conf.get("candidate_title"), str):
+                                        cand_id = created_by_title.get(conf["candidate_title"].strip())
+
+                                    self.db.add_conflict(
+                                        ConflictRecord(
+                                            project_id=project_id,
+                                            pinned_memory_id=target_pin.id,
+                                            candidate_memory_id=cand_id,
+                                            description=desc,
+                                            severity=ConflictSeverity.WARNING,
+                                        ),
+                                        conn=tx_conn,
+                                    )
+                                    task_conflicts += 1
+
+                        lease_ok = self.db.mark_dream_task(
+                            task.id,
+                            DreamTaskStatus.DONE,
+                            expected_attempts=task.attempts,
+                            require_processing=True,
+                            conn=tx_conn,
+                        )
+                        if not lease_ok:
+                            raise RuntimeError(f"微睡眠任务 {task.id} 认领租约已丢失（被其他 Worker 抢占），事务已回滚")
+
+                    ingested += task_ingested
+                    new_conflicts += task_conflicts
+                except Exception as exc:
+                    failed_tasks += 1
+                    logger.warning("处理微睡眠任务 %s 失败: %s", task.id, exc)
+                    self.db.mark_dream_task(
+                        task.id,
+                        DreamTaskStatus.FAILED,
+                        str(exc),
+                        expected_attempts=task.attempts,
+                        require_processing=True,
+                    )
+        finally:
+            if http_client is not None:
+                http_client.close()
+
+        merged = self._deduplicate_l2(project_id)
+        decay_report = self.engine.apply_decay_and_tier_shift(
+            project_id=project_id,
+            half_life_hours=half_life_hours,
+            demote_threshold=demote_threshold,
+        )
+        pointer_report = self._audit_pointers(project_id)
+
+        return {
+            "project_id": project_id,
+            "tasks_processed": len(claimed_tasks),
+            "failed_tasks": failed_tasks,
+            "llm_used": any_llm_used,
+            "llm_fallbacks": llm_fallbacks,
+            "memories_ingested": ingested,
+            "duplicates_merged": merged,
+            "conflicts_detected": new_conflicts,
+            "decay": decay_report,
+            "pointers": pointer_report,
+        }
