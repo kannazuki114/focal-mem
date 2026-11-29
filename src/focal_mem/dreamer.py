@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import json
 import logging
 import math
@@ -37,11 +36,6 @@ from focal_mem.workspace import is_same_or_within
 
 logger = logging.getLogger(__name__)
 
-_NUM_RE = re.compile(r"\d+(?:\.\d+)*")
-_NEGATION_TOKENS = (
-    "启用", "禁用", "开启", "关闭", "允许", "禁止", "必须", "不可", "不再", "取消",
-    "enable", "disable", "allow", "forbid", "must", "never", "no", "not",
-)
 _HEURISTIC_ZH_KWS = ("必须", "禁止", "决定", "采用", "改为", "改成", "设定", "规则")
 _HEURISTIC_EN_RE = re.compile(r"\b(constraint|decision|must|never|forbid|always|avoid)\b", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
@@ -166,20 +160,6 @@ def empty_dream_report(project_id: str = "default") -> dict[str, Any]:
             "errors": 0,
         },
     }
-
-
-def _extract_semantic_guards(text: str) -> tuple[tuple[str, ...], set[str]]:
-    """有序提取数字/版本号（保留重复与先后顺序）与极性关键词，防止去重误合并。"""
-    nums = tuple(_NUM_RE.findall(text))
-    low = text.lower()
-    polarities: set[str] = set()
-    for tok in _NEGATION_TOKENS:
-        if tok.isascii():
-            if re.search(rf"\b{re.escape(tok)}\b", low):
-                polarities.add(tok)
-        elif tok in low:
-            polarities.add(tok)
-    return nums, polarities
 
 
 def _clean_json_text(raw: str) -> str:
@@ -406,7 +386,7 @@ class FocalDreamer:
         ]
 
     def _deduplicate_l2(self, project_id: str) -> int:
-        """合并高度重复的 L2 记忆：带数值/极性防误伤护栏、长度/quick_ratio 剪枝与因果边重定向。"""
+        """合并规范化后标题、正文和类型均相同的 L2 记忆。"""
         l2_nodes = self.db.list_memories(
             project_id=project_id,
             tiers=[MemoryTier.L2_GIST],
@@ -415,107 +395,92 @@ class FocalDreamer:
         )
         l2_nodes.sort(key=lambda m: (m.surprise_score, m.updated_at), reverse=True)
 
-        sigs = [" ".join(f"{m.title} {m.content}".split()) for m in l2_nodes]
-        guards = [_extract_semantic_guards(s) for s in sigs]
+        groups: dict[tuple[MemoryKind, str, str], list[MemoryRecord]] = {}
+        for memory in l2_nodes:
+            title = memory.title.replace("\r\n", "\n").strip()
+            content = memory.content.replace("\r\n", "\n").strip()
+            if title and content:
+                groups.setdefault((memory.kind, title, content), []).append(memory)
 
         merged_count = 0
         dropped_ids: set[str] = set()
 
-        for i, keeper in enumerate(l2_nodes):
-            if keeper.id in dropped_ids:
-                continue
-            keeper_sig = sigs[i]
-            keeper_len = len(keeper_sig)
-            keeper_nums, keeper_pols = guards[i]
-            matcher = difflib.SequenceMatcher(None, keeper_sig, "")
-
-            for j in range(i + 1, len(l2_nodes)):
-                dup = l2_nodes[j]
-                if dup.id in dropped_ids or dup.kind != keeper.kind:
+        for group in groups.values():
+            for i, keeper in enumerate(group):
+                if keeper.id in dropped_ids:
                     continue
-
-                dup_nums, dup_pols = guards[j]
-                if keeper_nums != dup_nums or keeper_pols != dup_pols:
-                    continue
-
-                dup_sig = sigs[j]
-                dup_len = len(dup_sig)
-                if keeper_len == 0 or dup_len == 0:
-                    continue
-                if (2.0 * min(keeper_len, dup_len) / (keeper_len + dup_len)) < 0.86:
-                    continue
-
-                matcher.set_seq2(dup_sig)
-                if matcher.real_quick_ratio() < 0.86 or matcher.quick_ratio() < 0.86:
-                    continue
-                if matcher.ratio() < 0.86:
-                    continue
-
-                with self.db.transaction() as conn:
-                    # 内容相似度基于事务外快照，已改动的记忆交给下次整理重新比较。
-                    fresh_keeper = self.db.get_memory(keeper.id, conn=conn)
-                    fresh_dup = self.db.get_memory(dup.id, conn=conn)
-                    if (
-                        fresh_keeper is None
-                        or fresh_dup is None
-                        or fresh_keeper.tier != MemoryTier.L2_GIST
-                        or fresh_keeper.status != MemoryStatus.ACTIVE
-                        or fresh_dup.tier != MemoryTier.L2_GIST
-                        or fresh_dup.status != MemoryStatus.ACTIVE
-                        or (fresh_keeper.title, fresh_keeper.content, fresh_keeper.kind)
-                        != (keeper.title, keeper.content, keeper.kind)
-                        or (fresh_dup.title, fresh_dup.content, fresh_dup.kind)
-                        != (dup.title, dup.content, dup.kind)
-                    ):
+                for dup in group[i + 1:]:
+                    if dup.id in dropped_ids:
                         continue
 
-                    existing_ptr_keys = {(p.uri, p.start_line, p.end_line) for p in fresh_keeper.pointers}
-                    redundant_ptr_ids: list[str] = []
-                    for ptr in fresh_dup.pointers:
-                        key = (ptr.uri, ptr.start_line, ptr.end_line)
-                        if key not in existing_ptr_keys:
-                            self.db.reassign_pointer(ptr.id, fresh_keeper.id, conn=conn)
-                            existing_ptr_keys.add(key)
-                        else:
-                            redundant_ptr_ids.append(ptr.id)
-                    if redundant_ptr_ids:
-                        self.db.delete_pointers(redundant_ptr_ids, conn=conn)
-
-                    merged_tags = list(dict.fromkeys([*fresh_keeper.tags, *fresh_dup.tags]))
-                    merged_access = fresh_keeper.access_count + fresh_dup.access_count
-                    merged_surprise = max(fresh_keeper.surprise_score, fresh_dup.surprise_score)
-                    merged_decay = max(fresh_keeper.decay_score, fresh_dup.decay_score)
-                    if (
-                        merged_tags != fresh_keeper.tags
-                        or merged_access != fresh_keeper.access_count
-                        or merged_surprise != fresh_keeper.surprise_score
-                        or merged_decay != fresh_keeper.decay_score
-                    ):
-                        self.db.update_memory(
-                            fresh_keeper.id,
-                            tags=merged_tags,
-                            access_count=merged_access,
-                            surprise_score=merged_surprise,
-                            decay_score=merged_decay,
-                            conn=conn,
-                        )
-
-                    self.db.redirect_edges(fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn)
-                    self.db.update_memory(
-                        fresh_dup.id,
-                        status=MemoryStatus.FORGOTTEN,
-                        decay_score=0.0,
-                        valid_to=utc_now_iso(),
-                        conn=conn,
-                    )
-                    self.db.redirect_conflicts(
-                        fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn
-                    )
-
-                dropped_ids.add(dup.id)
-                merged_count += 1
+                    if self._merge_l2_duplicates(keeper, dup, project_id):
+                        dropped_ids.add(dup.id)
+                        merged_count += 1
 
         return merged_count
+
+    def _merge_l2_duplicates(self, keeper: MemoryRecord, dup: MemoryRecord, project_id: str) -> bool:
+        with self.db.transaction() as conn:
+            # 分组基于事务外快照，已改动的记忆交给下次整理。
+            fresh_keeper = self.db.get_memory(keeper.id, conn=conn)
+            fresh_dup = self.db.get_memory(dup.id, conn=conn)
+            if (
+                fresh_keeper is None
+                or fresh_dup is None
+                or fresh_keeper.tier != MemoryTier.L2_GIST
+                or fresh_keeper.status != MemoryStatus.ACTIVE
+                or fresh_dup.tier != MemoryTier.L2_GIST
+                or fresh_dup.status != MemoryStatus.ACTIVE
+                or (fresh_keeper.title, fresh_keeper.content, fresh_keeper.kind)
+                != (keeper.title, keeper.content, keeper.kind)
+                or (fresh_dup.title, fresh_dup.content, fresh_dup.kind)
+                != (dup.title, dup.content, dup.kind)
+            ):
+                return False
+
+            existing_ptr_keys = {(p.uri, p.start_line, p.end_line) for p in fresh_keeper.pointers}
+            redundant_ptr_ids: list[str] = []
+            for ptr in fresh_dup.pointers:
+                key = (ptr.uri, ptr.start_line, ptr.end_line)
+                if key not in existing_ptr_keys:
+                    self.db.reassign_pointer(ptr.id, fresh_keeper.id, conn=conn)
+                    existing_ptr_keys.add(key)
+                else:
+                    redundant_ptr_ids.append(ptr.id)
+            if redundant_ptr_ids:
+                self.db.delete_pointers(redundant_ptr_ids, conn=conn)
+
+            merged_tags = list(dict.fromkeys([*fresh_keeper.tags, *fresh_dup.tags]))
+            merged_access = fresh_keeper.access_count + fresh_dup.access_count
+            merged_surprise = max(fresh_keeper.surprise_score, fresh_dup.surprise_score)
+            merged_decay = max(fresh_keeper.decay_score, fresh_dup.decay_score)
+            if (
+                merged_tags != fresh_keeper.tags
+                or merged_access != fresh_keeper.access_count
+                or merged_surprise != fresh_keeper.surprise_score
+                or merged_decay != fresh_keeper.decay_score
+            ):
+                self.db.update_memory(
+                    fresh_keeper.id,
+                    tags=merged_tags,
+                    access_count=merged_access,
+                    surprise_score=merged_surprise,
+                    decay_score=merged_decay,
+                    conn=conn,
+                )
+
+            self.db.redirect_edges(fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn)
+            self.db.update_memory(
+                fresh_dup.id,
+                status=MemoryStatus.FORGOTTEN,
+                decay_score=0.0,
+                valid_to=utc_now_iso(),
+                conn=conn,
+            )
+            self.db.redirect_conflicts(
+                fresh_dup.id, fresh_keeper.id, project_id=project_id, conn=conn
+            )
+        return True
 
     def _audit_pointers(self, project_id: str) -> dict[str, int]:
         """按物理文件分组缓存内容批量体检活跃指针，在单一事务内回写修复结果并隔离单条错误。"""

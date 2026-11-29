@@ -7,6 +7,113 @@ import json
 from pathlib import Path
 
 from focal_mem.cli import build_parser, main
+from focal_mem.engine import FocalEngine
+
+
+def test_cli_codex_hook_install_preview_runtime_and_uninstall(tmp_path: Path, monkeypatch, capsys) -> None:
+    project = tmp_path / "Codex 项目"
+    project.mkdir()
+    workspace = ["--workspace", str(project)]
+    init = [*workspace, "init", "--client", "codex"]
+    assert main([*init, "--preview"]) == 0
+    capsys.readouterr()
+    assert not list(project.iterdir())
+
+    assert main(init) == 0
+    capsys.readouterr()
+    assert (project / ".codex" / "hooks.json").is_file()
+    assert (project / ".focal" / "focal.db").is_file()
+    assert main([
+        *workspace, "commit", "--title", "Pilot rule", "--content", "Keep the deployment note.",
+        "--tier", "L1_PINNED",
+    ]) == 0
+    capsys.readouterr()
+
+    payload = {"session_id": "pilot", "cwd": str(project), "hook_event_name": "SessionStart", "source": "startup"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert main([*workspace, "hook", "session-start", "--client", "codex"]) == 0
+    assert "Pilot rule" in capsys.readouterr().out
+
+    assert main([*init, "--uninstall"]) == 0
+    capsys.readouterr()
+    assert (project / ".focal" / "focal.db").is_file()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert main([*workspace, "hook", "session-start", "--client", "codex"]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_cli_note_export_and_apply(tmp_path: Path, capsys) -> None:
+    workspace = ["--workspace", str(tmp_path)]
+    notes_file = tmp_path / "edited.md"
+    assert main([
+        *workspace, "commit", "--title", "Design notes", "--content", "Original pilot body",
+    ]) == 0
+    memory = json.loads(capsys.readouterr().out)["memory"]
+    assert main([*workspace, "note", "export", memory["id"], "--output", str(notes_file)]) == 0
+    capsys.readouterr()
+    notes_file.write_text(
+        notes_file.read_text(encoding="utf-8").replace("Original pilot body", "Updated pilot body"), encoding="utf-8"
+    )
+
+    args = [*workspace, "note", "apply", str(notes_file)]
+    assert main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["changed"] and not preview["written"]
+    assert main([*args, "--write"]) == 0
+    assert json.loads(capsys.readouterr().out)["written"]
+    assert main([*workspace, "search", "Updated pilot body"]) == 0
+    assert json.loads(capsys.readouterr().out)["nodes"][0]["id"] == memory["id"]
+
+
+def test_cli_note_apply_keeps_existing_schema(tmp_path: Path, capsys) -> None:
+    workspace = ["--workspace", str(tmp_path)]
+    path = tmp_path / ".focal" / "focal.db"
+    engine = FocalEngine(path, base_dir=tmp_path)
+    memory = engine.commit_memory(title="Legacy note", content="Original body")["memory"]
+    with engine.db.transaction() as conn:
+        conn.execute("ALTER TABLE pointers DROP COLUMN tail_anchor")
+        conn.execute("PRAGMA user_version = 2")
+    original_db = path.read_bytes()
+
+    wrong_file = tmp_path / "invalid.md"
+    wrong_file.write_text("Unmanaged Markdown", encoding="utf-8")
+    assert main([*workspace, "note", "apply", str(wrong_file), "--write"]) == 1
+    assert "error" in json.loads(capsys.readouterr().out)
+    assert path.read_bytes() == original_db
+
+    target = tmp_path / "note.md"
+    assert main([*workspace, "note", "export", memory["id"], "--output", str(target)]) == 0
+    capsys.readouterr()
+    target.write_text(target.read_text(encoding="utf-8").replace("Original body", "Updated legacy body"), encoding="utf-8")
+    assert main([*workspace, "note", "apply", str(target), "--write"]) == 0
+    assert json.loads(capsys.readouterr().out)["written"]
+    assert engine.db.get_memory(memory["id"]).content == "Updated legacy body"
+    with engine.db.connect(read_only=True) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_cli_hydrate_and_export_accept_output_limits(tmp_path: Path, capsys) -> None:
+    workspace = ["--workspace", str(tmp_path)]
+    note = tmp_path / "notes.md"
+    note.write_text("Before\nTarget source text\nAfter\n", encoding="utf-8")
+    assert main([
+        *workspace, "commit", "--title", "Output budget", "--content", "A pinned rule. " * 60,
+        "--tier", "L1_PINNED", "--file", note.name, "--lines", "2",
+    ]) == 0
+    memory = json.loads(capsys.readouterr().out)["memory"]
+
+    assert main([
+        *workspace, "hydrate", memory["pointers"][0]["id"], "--max-lines", "1", "--max-chars", "20",
+    ]) == 0
+    excerpt = json.loads(capsys.readouterr().out)
+    assert excerpt["content"] == "2: Target source tex"
+    assert excerpt["truncated"]
+
+    assert main([*workspace, "export", "--format", "json", "--max-chars", "100"]) == 0
+    pack = json.loads(capsys.readouterr().out)
+    assert pack["budget"]["max_chars"] == 100
+    assert pack["budget"]["used_chars"] <= 100
+    assert pack["l1_pinned"][0]["content"].startswith("A pinned rule.")
 
 
 def test_cli_init_adapters_and_lifecycle_hooks(tmp_path: Path, monkeypatch, capsys) -> None:

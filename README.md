@@ -17,12 +17,12 @@ Instead of stuffing million-token histories into the context window, **FocalMem*
 2. **Causal Graph + Self-Healing Source Pointers**
    - Graph edges (`causes`, `depends_on`, `supersedes`, `contradicts`, `related_to`) link memory nodes without carrying bulky raw text.
    - Pointers store `uri`, `start_line:end_line`, `anchor_text`, `anchor_offset`, and a normalized `snippet_hash`.
-   - When files are edited and line numbers shift, `pointer_hydrate` automatically relocates the snippet and persists the updated coordinates.
+   - When edits shift line numbers, `pointer_hydrate` verifies the new location against the original fingerprint and anchors before saving it.
 3. **Active Forgetting Valve (`supersede` & Conflict Guard)**
    - Explicitly deprecates obsolete ideas via `memory_supersede`, filtering `superseded` and `forgotten` nodes out of default retrieval to prevent context rot.
    - Performs bidirectional constraint/polarity conflict detection against `L1_PINNED` rules and surfaces warnings at session bootstrap.
 4. **Offline "Micro-Sleep" Consolidation (`Dreamer`)**
-   - Atomic lease-protected background task queue (`dream_queue`), duplicate merging with numeric/polarity safeguards, L2-to-L3 decay demotion, and batch pointer health audits.
+   - Atomic lease-protected background task queue (`dream_queue`), L2 deduplication by matching kind, title, and content, L2-to-L3 decay demotion, and batch pointer health audits.
    - Works **zero-config** with local heuristic rules, or upgrades automatically to lightweight LLM semantic distillation (supports **OpenAI-compatible** endpoints and native **Google Gemini** REST API).
 5. **Cross-Platform & Zero External DB Dependencies**
    - Powered by single-file **SQLite (WAL + FTS5)** with `trigram` / escaped `LIKE` CJK+ASCII hybrid search.
@@ -85,6 +85,26 @@ uv run focal mcp --workspace-routing
 
 ---
 
+### Shared local memory across Codex, DeepSeek Harness, and Antigravity
+
+Configure each client to run the same local executable over stdio with `args = ["mcp", "--workspace-routing", "--allowed-roots", "<absolute-project-root>"]`. In Codex use `[mcp_servers.focal-mem]`. In DeepSeek Harness add a stdio server to the profile's MCP settings. In Antigravity add it under `mcpServers` in the client MCP configuration. Pass the same absolute root as `workspace_path` on every call from that project and use the same namespace (default `default`). The [Chinese quick start](README.zh-CN.md) includes complete Windows examples. [DSH MCP configuration](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md) · [Antigravity MCP configuration](https://antigravity.google/docs/mcp?tab=ide)
+
+### Codex lifecycle hooks and offline notes
+
+```text
+focal --workspace <project> init --client codex --preview
+focal --workspace <project> init --client codex
+focal --workspace <project> init --client codex --uninstall
+
+focal --workspace <project> note export <memory-id> --output decision.md
+focal --workspace <project> note apply decision.md
+focal --workspace <project> note apply decision.md --write
+```
+
+Review the project hooks with `/hooks` in Codex. FocalMem loads budgeted memory on session start and after compaction, and queues local transcript increments on `PreCompact` and `Stop`. Hook capture requires project-local opt-in. [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
+
+For offline editing, edit the body below the metadata comment. Relative paths resolve from the project root. Apply previews a diff by default and checks the project, memory state, and revision before writing. Body edits preserve the existing database schema. Editing an L1 rule checks it against active L1 and L2 memories in the same namespace. Re-export to a new file before the next edit after a successful write.
+
 ## CLI Usage
 
 ```bash
@@ -104,7 +124,7 @@ uv run focal commit \
 uv run focal search "SQLite" --depth 1
 
 # Hydrate exact source lines on demand (triggers self-healing if lines shifted)
-uv run focal hydrate ptr_xxxxxxxxxxxx --context 5
+uv run focal hydrate ptr_xxxxxxxxxxxx --context 5 --max-lines 100 --max-chars 6000
 
 # Supersede an obsolete decision (isolates old node from default recall)
 uv run focal supersede mem_xxxxxxxxxxxx \
@@ -117,7 +137,7 @@ uv run focal ingest --file notes.md --run
 uv run focal dream
 
 # Export a clean Markdown handoff snapshot (for new sessions or web AI chats)
-uv run focal export --snapshot
+uv run focal export --snapshot --max-chars 10000
 
 # Inspect or migrate projects from a legacy central global DB into per-project .focal/focal.db
 uv run focal list-legacy
@@ -147,6 +167,10 @@ The standard `stdio` MCP server (`focal mcp`, or `focal mcp --workspace-routing`
 | `focal://snapshot/{project_id}` | Parameterized MCP Resource template for fixed-mode multi-project snapshots. |
 
 > All 11 MCP tools require an absolute project root as `workspace_path` in dynamic mode (`--workspace-routing` or `FOCAL_MEM_WORKSPACE_ROUTING=1`). The argument is optional in fixed mode. In dynamic mode tools route to `<workspace_path>/.focal/focal.db`, and only write operations (`memory_commit` / `memory_ingest`) lazily initialize the project database.
+
+`memory_bootstrap` and `memory_export_snapshot` accept a positive `max_chars` per call (default 8000). This budget covers memory entries and excludes JSON or Markdown formatting. Read-only queries keep a legacy schema intact. Opening the database through a write-capable tool upgrades it.
+
+`pointer_hydrate` accepts positive `max_lines` and `max_chars` per call (defaults 200 and 12000). With a tight limit, the excerpt prioritizes the referenced text. The CLI exposes the same settings as `--max-lines` and `--max-chars`.
 
 ---
 

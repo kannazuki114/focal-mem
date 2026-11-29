@@ -152,13 +152,20 @@ class _WorkspaceEnginePool:
             old = self._entries.pop(evict_key)
             old.retired = True
 
-    def _open_existing_entry(self, target_ws: Path, target_db: Path, key: str) -> _PoolEntry | None:
+    def _open_existing_entry(
+        self, target_ws: Path, target_db: Path, key: str, *, read_only: bool
+    ) -> _PoolEntry | None:
         with self._lock_path(key):
             assert_storage_path_safe(target_ws, target_db)
             disk_id = get_file_identity(target_db)
             with self._lock:
                 cached = self._entries.get(key)
-                if cached is not None and disk_id is not None and cached.engine.db_identity == disk_id:
+                if (
+                    cached is not None
+                    and disk_id is not None
+                    and cached.engine.db_identity == disk_id
+                    and (read_only or not cached.engine.db.read_only)
+                ):
                     self._entries.move_to_end(key)
                     cached.in_use += 1
                     return cached
@@ -173,6 +180,7 @@ class _WorkspaceEnginePool:
                 base_dir=target_ws,
                 allow_outside_paths=self.allow_outside_paths,
                 create_if_missing=False,
+                read_only=read_only,
             )
             dreamer = FocalDreamer(engine)
             with self._lock:
@@ -189,15 +197,17 @@ class _WorkspaceEnginePool:
                 return entry
 
     @contextmanager
-    def borrow_existing(self, workspace_path: str = "") -> Iterator[_PoolEntry | None]:
+    def borrow_existing(self, workspace_path: str = "", *, read_only: bool = False) -> Iterator[_PoolEntry | None]:
         """借用已存在的目标工作区引擎；若库文件不存在则不建库并直接产出 None。"""
         target_ws, target_db = self.resolve_target(workspace_path)
-        with self._borrow_target(target_ws, target_db, canonical_pool_key(target_ws)) as entry:
+        with self._borrow_target(target_ws, target_db, canonical_pool_key(target_ws), read_only=read_only) as entry:
             yield entry
 
     @contextmanager
-    def _borrow_target(self, target_ws: Path, target_db: Path, key: str) -> Iterator[_PoolEntry | None]:
-        entry = self._open_existing_entry(target_ws, target_db, key)
+    def _borrow_target(
+        self, target_ws: Path, target_db: Path, key: str, *, read_only: bool = False
+    ) -> Iterator[_PoolEntry | None]:
+        entry = self._open_existing_entry(target_ws, target_db, key, read_only=read_only)
         if entry is None:
             yield None
             return
@@ -438,7 +448,7 @@ def create_mcp_server(
                 "全局动态路由模式下未绑定单一工作区；请调用传入 workspace_path 的 memory_export_snapshot 工具。"
             )
         try:
-            with pool.borrow_existing("") as entry:
+            with pool.borrow_existing(read_only=True) as entry:
                 if entry is None:
                     return FocalEngine.format_snapshot_from_pack(empty_bootstrap_pack(project_id="default"))
                 return entry.engine.export_snapshot()
@@ -453,7 +463,7 @@ def create_mcp_server(
                 "全局动态路由模式下未绑定单一工作区；请调用传入 workspace_path 的 memory_export_snapshot 工具。"
             )
         try:
-            with pool.borrow_existing("") as entry:
+            with pool.borrow_existing(read_only=True) as entry:
                 if entry is None:
                     return FocalEngine.format_snapshot_from_pack(empty_bootstrap_pack(project_id=project_id))
                 return entry.engine.export_snapshot(project_id=project_id)
@@ -468,12 +478,12 @@ def create_mcp_server(
         project_id: str = "default",
         task_hint: str = "",
         l2_limit: Annotated[int, Field(ge=0, le=50)] = 8,
-        max_chars: Annotated[int, Field(ge=500, le=32000)] = 8000,
+        max_chars: Annotated[int, Field(ge=1, description="记忆条目字符预算，可按次调整。")] = 8000,
         workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """开局对焦：获取 L1 核心铁律、未解决冲突警报、相关 L2 摘要卡及已废止禁区列表（目标缺库时只读返回空结构）。"""
         try:
-            with pool.borrow_existing(workspace_path) as entry:
+            with pool.borrow_existing(workspace_path, read_only=True) as entry:
                 if entry is None:
                     pack = empty_bootstrap_pack(project_id=project_id, max_chars=max_chars)
                 else:
@@ -501,7 +511,7 @@ def create_mcp_server(
     ) -> str:
         """因果图谱检索：仅返回节点精简摘要与原文指针，默认隔离已被废止的旧方案。"""
         try:
-            with pool.borrow_existing(workspace_path) as entry:
+            with pool.borrow_existing(workspace_path, read_only=True) as entry:
                 if entry is None:
                     res = empty_graph_result(
                         query=query,
@@ -527,8 +537,8 @@ def create_mcp_server(
     def pointer_hydrate(
         pointer_id: str,
         context_lines: Annotated[int, Field(ge=0, le=50)] = 5,
-        max_lines: Annotated[int, Field(ge=1, le=500)] = 200,
-        max_chars: Annotated[int, Field(ge=1, le=32000)] = 12000,
+        max_lines: Annotated[int, Field(ge=1)] = 200,
+        max_chars: Annotated[int, Field(ge=1)] = 12000,
         workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """按原文指针拉回高清片段（支持行号漂移与伸缩自愈、单次输出上限防护），并刷新对应记忆活跃热度。"""
@@ -721,12 +731,12 @@ def create_mcp_server(
     def memory_export_snapshot(
         project_id: str = "default",
         task_hint: str = "",
-        max_chars: Annotated[int, Field(ge=500, le=32000)] = 8000,
+        max_chars: Annotated[int, Field(ge=1, description="记忆条目字符预算，可按次调整。")] = 8000,
         workspace_path: str = _workspace_field(required=resolved_routing),
     ) -> str:
         """导出一份纯净的跨会话交接快照 Markdown，方便粘贴至任意 AI 界面继续工作。"""
         try:
-            with pool.borrow_existing(workspace_path) as entry:
+            with pool.borrow_existing(workspace_path, read_only=True) as entry:
                 if entry is None:
                     return FocalEngine.format_snapshot_from_pack(
                         empty_bootstrap_pack(project_id=project_id, max_chars=max_chars)

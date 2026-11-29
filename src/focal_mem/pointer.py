@@ -201,36 +201,7 @@ def _find_best_relocation(
     if pointer.tail_offset is None and (span > 1 or tail_anchor):
         return None
 
-    # 阶段 1.5：段落内部增删导致指纹改变时，利用唯一首锚点 + 尾锚点执行伸缩自愈
-    if (
-        pointer.tail_offset is not None
-        and len(anchor) >= 6
-        and len(tail_anchor) >= 6
-        and tail_anchor != anchor
-    ):
-        exact_starts = [idx + 1 for idx, ln in enumerate(lines) if anchor in ln.strip()]
-        if len(exact_starts) == 1:
-            anchor_line = exact_starts[0]
-            max_window_end = min(total, anchor_line + max(span * 3, 120))
-            exact_tails = [
-                ln_no
-                for ln_no in range(anchor_line + 1, max_window_end + 1)
-                if tail_anchor in lines[ln_no - 1].strip()
-            ]
-            if len(exact_tails) == 1:
-                new_end = min(total, exact_tails[0] + max(0, pointer.tail_offset))
-                target_start = max(1, anchor_line - max(0, pointer.anchor_offset))
-                if new_end >= target_start:
-                    new_offset = max(0, anchor_line - target_start)
-                    seg = lines[target_start - 1 : new_end]
-                    extracted_tail, extracted_tail_offset = _extract_tail_anchor(seg, new_offset, anchor)
-                    new_tail = extracted_tail or tail_anchor
-                    new_tail_offset = (
-                        extracted_tail_offset if extracted_tail else max(0, new_end - exact_tails[0])
-                    )
-                    return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail, new_tail_offset
-
-    # 阶段 2：基于首锚点文本的多级剪枝匹配（防极短行误命中、同名重复章节保持未校验防篡改）
+    # 阶段 2：匹配唯一首锚点。带独立尾锚点的片段还须确认末尾。
     if len(anchor) < 6:
         # 过短锚点（如 '{', '}', 'pass'）禁止孤立单行重定位，避免大面积误吸附
         return None
@@ -271,9 +242,24 @@ def _find_best_relocation(
 
     target_start = max(1, matched_anchor_line - max(0, pointer.anchor_offset))
     new_end = min(total, target_start + span - 1)
+    matched_tail_line: int | None = None
+    if pointer.tail_offset is not None and len(tail_anchor) >= 6 and tail_anchor != anchor:
+        max_window_end = min(total, matched_anchor_line + max(span * 3, 120))
+        exact_tails = [
+            ln_no
+            for ln_no in range(matched_anchor_line + 1, max_window_end + 1)
+            if tail_anchor in lines[ln_no - 1].strip()
+        ]
+        if len(exact_tails) != 1:
+            return None
+        matched_tail_line = exact_tails[0]
+        new_end = min(total, matched_tail_line + max(0, pointer.tail_offset))
+
     new_offset = max(0, matched_anchor_line - target_start)
     seg = lines[target_start - 1 : new_end]
     new_tail, new_tail_offset = _extract_tail_anchor(seg, new_offset, anchor)
+    if not new_tail and matched_tail_line is not None:
+        new_tail, new_tail_offset = tail_anchor, new_end - matched_tail_line
     return target_start, new_end, compute_snippet_hash("\n".join(seg)), new_offset, new_tail, new_tail_offset
 
 
@@ -414,33 +400,43 @@ def _read_pointer_impl(
 
     safe_max_lines = max(1, max_lines)
     safe_max_chars = max(1, max_chars)
-    ctx_start = max(1, eff_start - max(0, context_lines))
-    ctx_end = min(total, eff_end + max(0, context_lines))
+    requested_start = max(1, eff_start - max(0, context_lines))
+    requested_end = min(total, eff_end + max(0, context_lines))
+    ctx_start = eff_start
+    earliest_start = max(requested_start, eff_end - safe_max_lines + 1)
+    if earliest_start < eff_start:
+        # 先为目标片段保留字符，再从最近的前置行补入上下文。每行另含 ": " 和换行符。
+        remaining_chars = safe_max_chars + 1 - sum(
+            len(str(ln)) + 3 + len(lines[ln - 1]) for ln in range(eff_start, eff_end + 1)
+        )
+        for ln in range(eff_start - 1, earliest_start - 1, -1):
+            remaining_chars -= len(str(ln)) + 3 + len(lines[ln - 1])
+            if remaining_chars < 0:
+                break
+            ctx_start = ln
 
-    truncated = False
-    if (ctx_end - ctx_start + 1) > safe_max_lines:
-        ctx_end = ctx_start + safe_max_lines - 1
-        truncated = True
+    ctx_end = min(requested_end, ctx_start + safe_max_lines - 1)
+    truncated = ctx_start > requested_start or ctx_end < requested_end
 
     formatted: list[str] = []
     used_chars = 0
     trunc_hint = " … [输出已截断]"
     for ln in range(ctx_start, ctx_end + 1):
-        line_str = f"{ln}: {lines[ln - 1]}"
+        prefix = f"{ln}: "
+        line_str = f"{prefix}{lines[ln - 1]}"
         extra = len(line_str) + (1 if formatted else 0)
         if used_chars + extra > safe_max_chars:
             if not formatted:
-                formatted.append(line_str[:safe_max_chars])
+                first_line = lines[ln - 1] if safe_max_chars <= len(prefix) else line_str
+                formatted.append(first_line[:safe_max_chars])
             truncated = True
             break
         formatted.append(line_str)
         used_chars += extra
 
     content_text = "\n".join(formatted)
-    if truncated and safe_max_chars > len(trunc_hint) + 8:
-        content_text = content_text[:safe_max_chars - len(trunc_hint)].rstrip("\n")
-    ctx_end = ctx_start + content_text.count("\n")
-    if truncated and safe_max_chars > len(trunc_hint) + 8:
+    ctx_end = ctx_start + len(formatted) - 1
+    if truncated and len(content_text) + len(trunc_hint) <= safe_max_chars:
         content_text += trunc_hint
 
     return (

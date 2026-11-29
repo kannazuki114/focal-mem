@@ -48,6 +48,8 @@ def _gist_preview(text: str, max_chars: int = 180) -> str:
     compact = " ".join(text.strip().split())
     if len(compact) <= max_chars:
         return compact
+    if max_chars < 4:
+        return compact[:max_chars]
     return compact[: max_chars - 3] + "..."
 
 
@@ -151,7 +153,7 @@ def _normalize_utc(dt: datetime) -> datetime:
 
 def empty_bootstrap_pack(project_id: str = "default", *, max_chars: int = 8000) -> dict[str, Any]:
     """构造与真实空库完全同构的开局对焦空数据包（供缺库只读兜底复用）。"""
-    safe_max_chars = max(500, max_chars)
+    safe_max_chars = max(1, max_chars)
     return {
         "project_id": project_id,
         "open_conflicts": [],
@@ -251,8 +253,11 @@ class FocalEngine:
         allow_outside_paths: bool = False,
         create_if_missing: bool = True,
         read_only: bool = False,
+        upgrade_on_open: bool = True,
     ) -> None:
-        self.db = FocalDatabase(db_path, create_if_missing=create_if_missing, read_only=read_only)
+        self.db = FocalDatabase(
+            db_path, create_if_missing=create_if_missing, read_only=read_only, upgrade_on_open=upgrade_on_open
+        )
         self.base_dir = Path(base_dir).resolve() if base_dir else Path(db_path).resolve().parent
         self.allow_outside_paths = allow_outside_paths
 
@@ -341,25 +346,28 @@ class FocalEngine:
             "conflicts": [c.model_dump() for c in detected_conflicts],
         }
 
-    def _detect_pinned_conflicts(self, candidate: MemoryRecord, *, conn: Any = None) -> list[ConflictRecord]:
-        """双向检测候选记忆与全部活跃 L1 核心铁律是否存在变更、否定或互斥极性冲突。"""
-        pinned_nodes: list[MemoryRecord] = []
-        offset = 0
-        while True:
-            batch = self.db.list_memories(
-                project_id=candidate.project_id,
-                tiers=[MemoryTier.L1_PINNED],
-                statuses=[MemoryStatus.ACTIVE],
-                limit=200,
-                offset=offset,
-                conn=conn,
-            )
-            if not batch:
-                break
-            pinned_nodes.extend(batch)
-            if len(batch) < 200:
-                break
-            offset += 200
+    def _detect_pinned_conflicts(
+        self, candidate: MemoryRecord, *, conn: Any = None, pinned_rule: MemoryRecord | None = None,
+    ) -> list[ConflictRecord]:
+        """双向检测候选记忆与指定或全部活跃 L1 核心铁律的冲突。"""
+        pinned_nodes = []
+        if pinned_rule is not None:
+            pinned_nodes = [pinned_rule]
+        else:
+            offset = 0
+            while True:
+                batch = self.db.list_memories(
+                    project_id=candidate.project_id,
+                    tiers=[MemoryTier.L1_PINNED],
+                    statuses=[MemoryStatus.ACTIVE],
+                    limit=200,
+                    offset=offset,
+                    conn=conn,
+                )
+                pinned_nodes.extend(batch)
+                if len(batch) < 200:
+                    break
+                offset += 200
 
         if not pinned_nodes:
             return []
@@ -419,6 +427,28 @@ class FocalEngine:
                 existing_pairs.add(frozenset((pinned.id, candidate.id)))
                 conflicts.append(conflict)
         return conflicts
+
+    def _detect_edited_memory_conflicts(self, updated: MemoryRecord, *, conn: Any) -> list[ConflictRecord]:
+        conflicts = self._detect_pinned_conflicts(updated, conn=conn)
+        if updated.tier != MemoryTier.L1_PINNED:
+            return conflicts
+
+        offset = 0
+        batch_size = 200
+        while True:
+            batch = self.db.list_memories(
+                project_id=updated.project_id,
+                tiers=[MemoryTier.L2_GIST],
+                statuses=[MemoryStatus.ACTIVE],
+                limit=batch_size,
+                offset=offset,
+                conn=conn,
+            )
+            for candidate in batch:
+                conflicts.extend(self._detect_pinned_conflicts(candidate, conn=conn, pinned_rule=updated))
+            if len(batch) < batch_size:
+                return conflicts
+            offset += batch_size
 
     def supersede_memory(
         self,
@@ -560,7 +590,7 @@ class FocalEngine:
         safe_l2_limit = max(0, min(50, l2_limit))
         safe_l1_limit = max(0, min(100, l1_limit))
         safe_conflict_limit = max(0, min(50, conflict_limit))
-        safe_max_chars = max(500, max_chars)
+        safe_max_chars = max(1, max_chars)
 
         l1_nodes = self.db.list_memories(
             project_id=project_id,
@@ -616,36 +646,57 @@ class FocalEngine:
         used_chars = 0
         truncated = False
 
-        def serialize_node(m: MemoryRecord, *, full: bool, per_node_cap: int) -> dict[str, Any] | None:
+        def serialize_node(m: MemoryRecord, *, full: bool) -> dict[str, Any] | None:
             nonlocal used_chars, truncated
-            raw_text = m.content if full and len(m.content) <= per_node_cap else _gist_preview(m.content, max_chars=per_node_cap)
+            remaining = safe_max_chars - used_chars
+            if remaining < 62:
+                truncated = True
+                return None
+
+            title = m.title
+            if len(title) + 61 > remaining:
+                title = _gist_preview(title, max_chars=(remaining - 60) // 2)
+                truncated = True
+            raw_text = m.content if full else _gist_preview(m.content, max_chars=200)
+            text_budget = remaining - len(title) - 60
+            if len(raw_text) > text_budget:
+                if not full:
+                    truncated = True
+                    return None
+                raw_text = _gist_preview(raw_text, max_chars=text_budget)
+                truncated = True
+            used_chars += len(title) + len(raw_text) + 60
+
             entry = {
                 "id": m.id,
                 "tier": m.tier.value,
                 "kind": m.kind.value,
-                "title": m.title,
+                "title": title,
                 "content": raw_text,
-                "tags": m.tags[:6],
-                "pointers": [
-                    {
-                        "id": p.id,
-                        "uri": p.uri,
-                        "lines": f"{p.start_line}-{p.end_line}",
-                    }
-                    for p in m.pointers[:5]
-                ],
+                "tags": [],
+                "pointers": [],
             }
-            est = len(m.title) + len(raw_text) + 60
-            if used_chars + est > safe_max_chars and used_chars > 0:
-                truncated = True
-                return None
-            used_chars += est
+            for pointer in m.pointers[:5]:
+                ref = {"id": pointer.id, "uri": pointer.uri, "lines": f"{pointer.start_line}-{pointer.end_line}"}
+                cost = sum(map(len, ref.values())) + 12
+                if used_chars + cost <= safe_max_chars:
+                    entry["pointers"].append(ref)
+                    used_chars += cost
+                else:
+                    truncated = True
+            for tag in m.tags[:6]:
+                cost = len(tag) + 3
+                if used_chars + cost <= safe_max_chars:
+                    entry["tags"].append(tag)
+                    used_chars += cost
+                else:
+                    truncated = True
             return entry
 
         # 优先确保核心铁律（L1_PINNED）进入预算，防止大批量冲突告警将其挤出焦距
         serialized_l1 = []
         for m in l1_nodes:
-            node = serialize_node(m, full=True, per_node_cap=600)
+            node = serialize_node(m, full=True)
             if node is None:
                 break
             serialized_l1.append(node)
@@ -676,20 +727,26 @@ class FocalEngine:
 
         serialized_l2 = []
         for m in l2_nodes:
-            node = serialize_node(m, full=False, per_node_cap=200)
+            node = serialize_node(m, full=False)
             if node is None:
                 break
             serialized_l2.append(node)
+
+        serialized_guardrails = []
+        for m in superseded_recent:
+            cost = len(m.title) + len(m.id) + len(m.valid_to or "") + 18
+            if used_chars + cost > safe_max_chars:
+                truncated = True
+                break
+            serialized_guardrails.append({"id": m.id, "title": m.title, "valid_to": m.valid_to})
+            used_chars += cost
 
         return {
             "project_id": project_id,
             "open_conflicts": serialized_conflicts,
             "l1_pinned": serialized_l1,
             "l2_gist": serialized_l2,
-            "superseded_guardrails": [
-                {"id": m.id, "title": m.title, "valid_to": m.valid_to}
-                for m in superseded_recent
-            ],
+            "superseded_guardrails": serialized_guardrails,
             "budget": {
                 "used_chars": used_chars,
                 "max_chars": safe_max_chars,
@@ -956,7 +1013,7 @@ class FocalEngine:
 
         budget = pack.get("budget") or {}
         if budget.get("truncated"):
-            lines.append(f"> 注：因输出字符预算上限（{budget.get('max_chars')} 字符），部分低优先级条目已按焦距裁剪。")
+            lines.append(f"> 注：受记忆字符预算（{budget.get('max_chars')} 字符）限制，部分内容已裁剪。")
             lines.append("")
 
         return "\n".join(lines).strip() + "\n"

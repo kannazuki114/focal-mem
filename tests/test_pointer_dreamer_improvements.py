@@ -212,8 +212,8 @@ def test_exact_hash_relocation_handles_short_anchor_after_leading_blank(tmp_path
 def test_dreamer_dedup_retains_combined_usage_and_strongest_scores(tmp_path: Path) -> None:
     engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
     dreamer = FocalDreamer(engine, config=DreamerConfig(api_key=None))
-    keeper_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday.", surprise_score=0.93)["memory"]["id"]
-    duplicate_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday!", surprise_score=0.74)["memory"]["id"]
+    keeper_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday.\nThe lab closes on holidays.", surprise_score=0.93)["memory"]["id"]
+    duplicate_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday.\r\nThe lab closes on holidays.", surprise_score=0.74)["memory"]["id"]
     engine.db.update_memory(keeper_id, access_count=4, decay_score=0.42, tags=["keeper"])
     engine.db.update_memory(duplicate_id, access_count=7, decay_score=0.87, tags=["dup"])
 
@@ -233,7 +233,7 @@ def test_dedup_does_not_forget_memory_edited_after_comparison(tmp_path: Path, mo
     engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
     dreamer = FocalDreamer(engine, config=DreamerConfig(api_key=None))
     engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday.", surprise_score=0.93)
-    duplicate_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday!", surprise_score=0.74)["memory"]["id"]
+    duplicate_id = engine.commit_memory(title="Lab schedule", content="The laboratory opens every weekday.", surprise_score=0.74)["memory"]["id"]
     original_transaction = engine.db.transaction
     updated_content = "The laboratory closed indefinitely after a burst pipe."
 
@@ -260,3 +260,51 @@ def test_dreamer_default_cycle_claims_only_fifty_tasks(tmp_path: Path) -> None:
     assert dreamer.run_cycle()["tasks_processed"] == 50
     assert dreamer.run_cycle(max_tasks=1)["tasks_processed"] == 1
     assert dreamer.run_cycle()["tasks_processed"] == 1
+
+
+def test_hydrate_does_not_replace_missing_tail_with_next_section(tmp_path: Path) -> None:
+    engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
+    note = tmp_path / "release.md"
+    note.write_text(
+        "## Deployment procedure\nPrepare the staging environment\nRun the signed rollout\n\n"
+        "## Undo rollout\nRestore the previous release\n",
+        encoding="utf-8",
+    )
+    record = engine.commit_memory(
+        title="Rollout", content="Deployment procedure", file_path=note.name, start_line=1, end_line=3,
+    )
+    pointer_id = record["memory"]["pointers"][0]["id"]
+    original = engine.db.get_pointer(pointer_id)
+    note.write_text(
+        "## Deployment procedure\n\n## Undo rollout\nRestore the previous release\n",
+        encoding="utf-8",
+    )
+
+    hydrated = engine.hydrate_pointer(pointer_id, context_lines=0)
+
+    assert hydrated.status_note == "drifted_unverified"
+    assert not hydrated.healed
+    assert engine.db.get_pointer(pointer_id) == original
+
+
+@pytest.mark.parametrize(
+    "max_lines,max_chars,expected_text", [(1, 12000, "3: Target text"), (200, 15, "3: Target text"), (200, 1, "T")],
+)
+def test_hydrate_prioritizes_target_over_preceding_context(
+    tmp_path: Path, max_lines: int, max_chars: int, expected_text: str,
+) -> None:
+    engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
+    note = tmp_path / "source.txt"
+    note.write_text("Long preceding context\nAnother long preceding line\nTarget text\nAfterward\n", encoding="utf-8")
+    record = engine.commit_memory(
+        title="Excerpt", content="Source summary", file_path=note.name, start_line=3, end_line=3,
+    )
+    pointer_id = record["memory"]["pointers"][0]["id"]
+
+    hydrated = engine.hydrate_pointer(pointer_id, context_lines=2, max_lines=max_lines, max_chars=max_chars)
+
+    assert hydrated.status_note == "ok"
+    assert hydrated.truncated
+    assert (hydrated.context_start_line, hydrated.context_end_line) == (3, 3)
+    assert hydrated.content.startswith(expected_text)
+    assert len(hydrated.content) <= max_chars

@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
+from focal_mem.db import SCHEMA_VERSION
+from focal_mem.engine import FocalEngine
 from focal_mem.mcp_server import create_mcp_server
+from focal_mem.models import MemoryTier
 
 
 def _extract_result_text(call_result: object) -> str:
@@ -93,6 +96,83 @@ def test_mcp_server_tools_resources_and_errors_e2e(tmp_path: Path) -> None:
                     "end_line": 1,
                 },
             )
+
+    asyncio.run(scenario())
+
+
+def test_mcp_read_tools_and_resources_leave_legacy_schema_until_first_write(tmp_path: Path) -> None:
+    path = tmp_path / "focal.db"
+    engine = FocalEngine(path, base_dir=tmp_path)
+    title = "Legacy project decision"
+    engine.commit_memory(title=title, content="Retain the published decision.", tier=MemoryTier.L1_PINNED)
+    with engine.db.transaction() as conn:
+        conn.execute("ALTER TABLE pointers DROP COLUMN tail_anchor")
+        conn.execute("PRAGMA user_version = 2")
+    original = path.read_bytes()
+    server = create_mcp_server(workspace_dir=str(tmp_path), db_path=str(path))
+
+    async def scenario() -> None:
+        for name, args in (
+            ("memory_bootstrap", {}),
+            ("graph_query", {"query": title}),
+            ("memory_export_snapshot", {}),
+        ):
+            assert title in _extract_result_text(await server.call_tool(name, args))
+        for uri in ("focal://l1-pinned", "focal://snapshot/default"):
+            assert any(title in item.content for item in await server.read_resource(uri))
+        with engine.db.connect(read_only=True) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert path.read_bytes() == original
+
+        write = await server.call_tool("memory_commit", {"title": "New entry", "content": "Write succeeds."})
+        assert "New entry" in _extract_result_text(write)
+        with engine.db.connect(read_only=True) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        read_again = await server.call_tool("graph_query", {"query": "New entry"})
+        assert "New entry" in _extract_result_text(read_again)
+
+    asyncio.run(scenario())
+
+
+def test_mcp_output_limits_can_be_adjusted_per_call(tmp_path: Path) -> None:
+    path = tmp_path / "focal.db"
+    note = tmp_path / "notes.md"
+    note.write_text("".join(f"Line {n} has some original material.\n" for n in range(530)), encoding="utf-8")
+    engine = FocalEngine(path, base_dir=tmp_path)
+    source = "Preserve the complete pinned rule. " * 40
+    pinned = engine.commit_memory(
+        title="Pinned",
+        content=source,
+        tier=MemoryTier.L1_PINNED,
+        file_path=note.name,
+        start_line=1,
+        end_line=530,
+    )["memory"]
+    server = create_mcp_server(workspace_dir=str(tmp_path), db_path=str(path))
+
+    async def scenario() -> None:
+        async def call(name: str, args: dict) -> str:
+            return _extract_result_text(await server.call_tool(name, args))
+
+        default = json.loads(await call("memory_bootstrap", {}))
+        assert default["budget"]["max_chars"] == 8000
+        assert default["l1_pinned"][0]["content"] == source.rstrip()
+
+        for limit in (1, 250, 500, 40000):
+            pack = json.loads(await call("memory_bootstrap", {"max_chars": limit}))
+            assert pack["budget"]["max_chars"] == limit
+            assert pack["budget"]["used_chars"] <= limit
+            if 1 < limit < 600:
+                assert pack["budget"]["truncated"]
+                assert pack["l1_pinned"][0]["content"].startswith("Preserve")
+                assert len(pack["l1_pinned"][0]["content"]) < len(source.rstrip())
+        assert "Pinned" in await call("memory_export_snapshot", {"max_chars": 250})
+
+        pointer = {"pointer_id": pinned["pointers"][0]["id"], "context_lines": 0}
+        short = json.loads(await call("pointer_hydrate", {**pointer, "max_lines": 1, "max_chars": 25}))
+        long = json.loads(await call("pointer_hydrate", {**pointer, "max_lines": 530, "max_chars": 40000}))
+        assert len(short["content"]) <= 25 and short["truncated"]
+        assert long["content"].count("\n") == 529 and not long["truncated"]
 
     asyncio.run(scenario())
 

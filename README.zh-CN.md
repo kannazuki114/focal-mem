@@ -17,12 +17,12 @@
 2. **因果图谱 + 自愈型原文指针**
    - 图谱节点之间通过因果演化边（`causes`、`depends_on`、`supersedes`、`contradicts`、`related_to`）关联，默认检索仅返回精简摘要与指针索引，大幅节约 Token。
    - 指针同时记录 `uri`、`start_line:end_line`、`anchor_text`、`anchor_offset` 与片段指纹 `snippet_hash`。
-   - 当磁盘源码或长文档增删改导致行号偏移时，`pointer_hydrate` 自动局部重定位并回写最新坐标。
+   - 当文件编辑导致行号偏移时，`pointer_hydrate` 根据原文指纹和锚点校验新坐标，并在定位明确时回写。
 3. **主动遗忘阀（防上下文腐烂与“翻旧账”）**
    - 当方案被推翻时，通过 `memory_supersede` 建立因果替代链，将旧方案标记为 `superseded` 并踢出默认召回，同时在开局注入“禁区提示”。
    - 写入或置顶时自动对 `L1_PINNED` 铁律执行双向约束与极性冲突检测。
 4. **“微睡眠”离线整理引擎（`Dreamer`）**
-   - 支持带租约代数锁保护的异步任务队列（`dream_queue`）、带数值顺序与极性防误伤护栏的 L2 去重、冷门节点 L2->L3 降级，以及按文件分组缓存的全库活跃指针体检。
+   - 支持带租约代数锁保护的异步任务队列（`dream_queue`）、按类型和相同标题及正文合并 L2 重复记忆、冷门节点 L2->L3 降级，以及按文件分组缓存的活跃指针体检。
    - **双模运行**：零外部 API Key 时采用本地启发式规则稳定运行；配置后可接入轻量级小模型（支持 **OpenAI 兼容接口** 与 **Google Gemini 原生 REST API**）。
 5. **跨平台通用与零外部数据库依赖**
    - 基于单文件 **SQLite（WAL + FTS5）**，结合 `trigram` 与防通配符注入的转义 `LIKE` 实现中英文混合检索。
@@ -85,6 +85,65 @@ uv run focal mcp --workspace-routing
 
 ---
 
+### Codex、DeepSeek Harness 和 Antigravity 共用项目记忆
+
+三个客户端都通过本地 stdio 启动同一个 FocalMem 可执行文件。下面以 Windows 为例，替换两处绝对路径。切换客户端后，工具调用仍传入同一个项目绝对根目录 `workspace_path`，写入和检索使用相同的命名空间。默认命名空间是 `default`。
+
+**Codex**  在已有 `config.toml` 的 `[mcp_servers.focal-mem]` 段中设置：
+
+```toml
+[mcp_servers.focal-mem]
+command = "C:/tools/focal-mem/.venv/Scripts/focal.exe"
+args = ["mcp", "--workspace-routing", "--allowed-roots", "D:/projects/my-project"]
+```
+
+**DeepSeek Harness**  在对应 profile 的 MCP 设置中新增本地 stdio 服务，名称设为 `focal-mem`，使用上面的 command 和 args。独立试点 profile 也可把以下条目合入其 Cordis 配置。若已有其他服务，建议用 MCP 设置追加，避免整个 `servers` 映射被覆盖。 [DSH MCP 配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-manager/README.md)
+
+```yaml
+- id: mcp-manager
+  config:
+    servers:
+      focal-mem:
+        transport: stdio
+        command: C:/tools/focal-mem/.venv/Scripts/focal.exe
+        args: ["mcp", "--workspace-routing", "--allowed-roots", "D:/projects/my-project"]
+```
+
+**Antigravity**  打开 MCP 配置，在已有 `mcpServers` 中合入服务。项目内的 Antigravity 适配器也可以继续使用。 [Antigravity MCP 文档](https://antigravity.google/docs/mcp?tab=ide)
+
+```json
+{
+  "mcpServers": {
+    "focal-mem": {
+      "command": "C:/tools/focal-mem/.venv/Scripts/focal.exe",
+      "args": ["mcp", "--workspace-routing", "--allowed-roots", "D:/projects/my-project"]
+    }
+  }
+}
+```
+
+先让三端各自调用 `memory_bootstrap`，再在试点用 `memory_commit` 写入一条可识别的测试记录，并从另外两端用 `graph_query` 验证 ID 相同。替换已加载的 FocalMem 后，从新连接验证工具 schema 和结果。
+
+### Codex 项目 Hook
+
+```powershell
+focal --workspace "D:/projects/my-project" init --client codex --preview
+focal --workspace "D:/projects/my-project" init --client codex
+focal --workspace "D:/projects/my-project" init --client codex --uninstall
+```
+
+安装后，在受信任的项目中用 Codex 的 `/hooks` 审核 FocalMem 条目。开局和压缩后的 `SessionStart` 恢复预算内记忆，`PreCompact` 和 `Stop` 把转录中识别出的用户与助手正文增量入本地 Dreamer 队列。项目内只需安装一次，Hook 自身不调用模型。整理队列可继续用 `focal dream`。卸载会停用此项目的 FocalMem Hook，保留项目库。 [Codex Hooks 文档](https://learn.chatgpt.com/docs/hooks)
+
+### 离线编辑一条记忆
+
+```powershell
+focal --workspace "D:/projects/my-project" note export mem_xxxxxxxxxxxx --output decision.md
+focal --workspace "D:/projects/my-project" note apply decision.md
+focal --workspace "D:/projects/my-project" note apply decision.md --write
+```
+
+使用编辑器修改元数据注释下方的正文。相对文件路径按项目根目录解析。导出会保护现有文件，回写后继续编辑时请重新导出到新文件。预览显示差异，`--write` 更新正文及检索索引，兼容旧库的原有结构。修改 L1 铁律会重新检查同一命名空间的活跃 L1 和 L2 记忆。文件过期、属于其他项目或对应记忆已经废止时会被拒绝。整个流程仅使用本地文件和数据库。
+
 ## CLI 常用命令
 
 ```bash
@@ -104,7 +163,7 @@ uv run focal commit \
 uv run focal search "SQLite" --depth 1
 
 # 按指针按需拉回磁盘原文（行号漂移时自动触发自愈）
-uv run focal hydrate ptr_xxxxxxxxxxxx --context 5
+uv run focal hydrate ptr_xxxxxxxxxxxx --context 5 --max-lines 100 --max-chars 6000
 
 # 废止过时方案并用新结论替代（旧废案自动隔离出默认召回）
 uv run focal supersede mem_xxxxxxxxxxxx \
@@ -117,7 +176,7 @@ uv run focal ingest --file notes.md --run
 uv run focal dream
 
 # 导出纯净 Markdown 上下文交接快照（可复制粘贴至任意网页版 AI）
-uv run focal export --snapshot
+uv run focal export --snapshot --max-chars 10000
 
 # 查看或迁移旧版全局中央库中的历史项目到对应工作区 .focal/focal.db
 uv run focal list-legacy
@@ -132,7 +191,7 @@ uv run focal --workspace /path/to/your/project migrate-legacy
 
 | 工具 / 资源 | 功能说明 |
 | :--- | :--- |
-| `memory_bootstrap` | 开局对焦：拉取全部 `L1_PINNED` 核心铁律、未决冲突告警、预算受控的 `L2_GIST` 摘要卡及废案禁区（目标未建库时零副作用返回空结构）。 |
+| `memory_bootstrap` | 开局对焦：在预算内优先拉取 `L1_PINNED` 核心铁律，并返回未决冲突、`L2_GIST` 摘要卡及废案禁区（目标未建库时返回空结构）。 |
 | `graph_query` | 混合全文 + N 跳因果图谱检索，仅返回精简节点和指针索引，不注入大段原文。 |
 | `pointer_hydrate` | 顺指针拉回磁盘原文切片（支持漂移/段落伸缩自愈及输出上限防撑爆），并刷新热点与将归档 L3 记忆升回 L2。 |
 | `memory_commit` | 写入新记忆节点，可选挂接原文指针、因果父节点并执行 L1 冲突初筛（首次写入时懒建 `<workspace_path>/.focal/focal.db`）。 |
@@ -147,6 +206,10 @@ uv run focal --workspace /path/to/your/project migrate-legacy
 | `focal://snapshot/{project_id}` | 支持固定模式下多项目命名空间的 MCP Resource 资源模板。 |
 
 > 全部 11 个 MCP 工具在动态模式（`--workspace-routing` 或 `FOCAL_MEM_WORKSPACE_ROUTING=1`）下都要求传入项目绝对根目录 `workspace_path`，固定模式可省略。动态模式下，工具路由到 `<workspace_path>/.focal/focal.db`，仅写入类操作（`memory_commit` / `memory_ingest`）在校验通过后懒建项目数据库。
+
+`memory_bootstrap` 和 `memory_export_snapshot` 可按次传入正整数 `max_chars`，默认 8000。这个预算用于记忆条目，JSON 和 Markdown 的格式开销另计。只读调用保留旧库的原有结构。MCP 可写工具在打开旧库时按需升级。
+
+`pointer_hydrate` 可按次传入正整数 `max_lines` 和 `max_chars`，默认 200 行、12000 字符。额度有限时优先返回指针正文，再填入上下文。命令行对应参数为 `--max-lines` 和 `--max-chars`。
 
 ---
 

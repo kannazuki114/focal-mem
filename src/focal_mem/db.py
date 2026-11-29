@@ -122,13 +122,15 @@ class FocalDatabase:
     """单文件 SQLite 记忆数据库封装，负责 Schema 版本管理、WAL 调优与事务化读写。"""
 
     def __init__(
-        self, db_path: str | Path, *, create_if_missing: bool = True, read_only: bool = False
+        self, db_path: str | Path, *, create_if_missing: bool = True, read_only: bool = False,
+        upgrade_on_open: bool = True,
     ) -> None:
         if read_only and create_if_missing:
             raise ValueError("只读数据库必须使用 create_if_missing=False")
         self.db_path = Path(db_path).absolute()
         self.create_if_missing = create_if_missing
         self.read_only = read_only
+        self.upgrade_on_open = upgrade_on_open
         self._fts_tokenizer = "trigram"
         self.file_identity = get_file_identity(self.db_path)
         if self.file_identity is None and (self.db_path.exists() or self.db_path.is_symlink()):
@@ -285,7 +287,7 @@ class FocalDatabase:
         fts_sql = existing_tables["memories_fts"]
         self._fts_tokenizer = "trigram" if "trigram" in fts_sql.lower() else "unicode61"
 
-        if current_ver < SCHEMA_VERSION and not self.read_only:
+        if current_ver < SCHEMA_VERSION and not self.read_only and self.upgrade_on_open:
             self._init_schema()
 
     def _init_schema(self) -> None:

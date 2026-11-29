@@ -61,6 +61,26 @@ def test_dreamer_offline_heuristic_dedup_and_pointer_audit(tmp_path: Path) -> No
     assert len(active_l2) == 1
 
 
+def test_dreamer_maintains_distinct_facts_with_shared_wording(tmp_path: Path) -> None:
+    engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
+    dreamer = FocalDreamer(engine, config=DreamerConfig(api_key=None))
+    template = "For the current production release, the approved deployment region for all customer services is {}."
+    facts = [
+        ("Production deployment", template.format("Europe")),
+        ("Production deployment", template.format("Asia")),
+        ("Production deployment Europe", "Asia"),
+        ("Production deployment", "Europe Asia"),
+    ]
+    ids = {
+        engine.commit_memory(title=title, content=content)["memory"]["id"]
+        for title, content in facts
+    }
+
+    assert dreamer.run_cycle()["duplicates_merged"] == 0
+    active = engine.db.list_memories(tiers=[MemoryTier.L2_GIST], statuses=[MemoryStatus.ACTIVE])
+    assert {record.id for record in active} == ids
+
+
 def test_dreamer_with_mock_llm_endpoint(tmp_path: Path, monkeypatch) -> None:
     engine = FocalEngine(tmp_path / "focal.db", base_dir=tmp_path)
     engine.commit_memory(

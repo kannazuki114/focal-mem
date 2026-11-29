@@ -46,17 +46,31 @@ def _get_engine(workspace: str | None, db: str | None):
     return base_dir, db_path, FocalEngine(db_path, base_dir=base_dir)
 
 
-def _try_get_existing_engine(workspace: str | None, db: str | None):
+def _try_get_existing_engine(
+    workspace: str | None, db: str | None, *, read_only: bool = False, upgrade_on_open: bool = True
+):
     from focal_mem.engine import FocalEngine
 
     base_dir, db_path = _resolve_paths(workspace, db)
     if not db_path.is_file():
         return base_dir, db_path, None
-    return base_dir, db_path, FocalEngine(db_path, base_dir=base_dir, create_if_missing=False)
+    return base_dir, db_path, FocalEngine(
+        db_path, base_dir=base_dir, create_if_missing=False, read_only=read_only, upgrade_on_open=upgrade_on_open
+    )
 
 
 def _default_global_legacy_db() -> Path:
     return Path.home() / ".gemini" / "config" / "plugins" / "focal-mem" / "data" / "focal.db"
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("请输入正整数") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("请输入正整数")
+    return value
 
 
 def _parse_line_range(raw: str | None) -> tuple[int | None, int | None]:
@@ -313,11 +327,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", parents=[parent], help="初始化本地记忆库并生成客户端适配配置")
     p_init.add_argument(
         "--client",
-        choices=["antigravity", "claude", "cursor", "generic", "all"],
+        choices=["antigravity", "claude", "cursor", "generic", "codex", "all"],
         default="generic",
         help="目标 AI 客户端配置类型",
     )
     p_init.add_argument("--portable", action="store_true", help="生成不含本机绝对路径的可移植配置")
+    codex_init_mode = p_init.add_mutually_exclusive_group()
+    codex_init_mode.add_argument("--preview", action="store_true", help="预览 Codex Hook 配置")
+    codex_init_mode.add_argument("--uninstall", action="store_true", help="移除 FocalMem 的 Codex Hook")
 
     sub.add_parser("status", parents=[parent], help="查看 L1/L2/L3 分布、待处理队列与冲突告警")
 
@@ -354,6 +371,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hyd = sub.add_parser("hydrate", parents=[parent], help="按指针 ID 拉取原文切片并触发自愈")
     p_hyd.add_argument("pointer_id")
     p_hyd.add_argument("--context", type=int, default=5)
+    p_hyd.add_argument("--max-lines", type=_positive_int, default=200, help="原文输出行数上限")
+    p_hyd.add_argument("--max-chars", type=_positive_int, default=12000, help="原文输出字符上限")
 
     p_ingest = sub.add_parser("ingest", parents=[parent], help="将文件或文本投递到微睡眠队列")
     p_ingest.add_argument("--file", default=None, help="要入队的文本文件")
@@ -366,6 +385,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--format", choices=["markdown", "json"], default="markdown", help="导出格式")
     p_exp.add_argument("--snapshot", action="store_true", help="兼容参数：导出交接快照")
     p_exp.add_argument("--task", default="", help="可选当前任务聚焦提示")
+    p_exp.add_argument("--max-chars", type=_positive_int, default=8000, help="记忆条目字符预算")
+
+    p_note = sub.add_parser("note", parents=[parent], help="离线编辑单条记忆的 Markdown 正文")
+    note_commands = p_note.add_subparsers(dest="note_command", required=True)
+    p_note_export = note_commands.add_parser("export", parents=[parent], help="导出活跃记忆")
+    p_note_export.add_argument("memory_id")
+    p_note_export.add_argument("--output", required=True, type=Path)
+    p_note_apply = note_commands.add_parser("apply", parents=[parent], help="预览或应用 Markdown 的正文修改")
+    p_note_apply.add_argument("source", type=Path)
+    p_note_apply.add_argument("--write", action="store_true", help="校验版本后写回数据库")
 
     p_mcp = sub.add_parser("mcp", parents=[parent], help="启动标准 stdio MCP Server")
     p_mcp.add_argument(
@@ -394,7 +423,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--target-project", default="default", help="迁入本地库后的命名空间（默认 default）")
 
     p_hook = sub.add_parser("hook", parents=[parent], help="处理客户端生命周期 Hook（从 stdin 读 JSON）")
-    p_hook.add_argument("event", choices=["session-start", "stop"])
+    p_hook.add_argument("event", choices=["session-start", "pre-compact", "post-compact", "stop"])
+    p_hook.add_argument("--client", choices=["antigravity", "codex"], default="antigravity")
+    p_hook.add_argument("--max-chars", type=_positive_int, default=8000, help="恢复记忆时的字符预算")
 
     return parser
 
@@ -403,6 +434,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "init" and (args.preview or args.uninstall) and args.client != "codex":
+        parser.error("--preview 和 --uninstall 仅适用于 init --client codex")
+    if args.command == "hook" and args.client != "codex" and args.event in {"pre-compact", "post-compact"}:
+        parser.error("压缩事件需要 hook --client codex")
 
     # mcp 与 legacy 分支优先于 _get_engine，保证环境变量生效且不副作用建库
     if args.command == "mcp":
@@ -423,6 +458,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "init" and args.client == "codex":
+            from focal_mem.adapters.codex import install_codex_hooks
+
+            base_dir, db_path = _resolve_paths(args.workspace, args.db)
+            if db_path != base_dir / ".focal" / "focal.db":
+                raise ValueError("Codex Hook 使用项目内的 .focal/focal.db")
+            options = {"portable": args.portable, "project_id": args.project}
+            if args.uninstall:
+                result = install_codex_hooks(base_dir, uninstall=True, **options)
+            else:
+                result = install_codex_hooks(base_dir, preview=True, **options)
+                if not args.preview:
+                    _get_engine(str(base_dir), str(db_path))
+                    result = install_codex_hooks(base_dir, **options)
+            print(json.dumps({"db_path": str(db_path), **result}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "hook" and args.client == "codex":
+            from focal_mem.codex_hooks import run_codex_hook
+
+            payload = _read_stdin_json()
+            result = run_codex_hook(
+                Path(args.workspace), args.event, payload, project_id=args.project, max_chars=args.max_chars
+            ) if args.workspace else {}
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        if args.command == "note":
+            from focal_mem.notes import apply_note, export_note
+
+            writing = args.note_command == "apply" and args.write
+            # 正文编辑兼容旧表，失败或无变更时也不触发独立的 schema 升级。
+            base_dir, db_path, engine = _try_get_existing_engine(
+                args.workspace, args.db, read_only=not writing, upgrade_on_open=False
+            )
+            if engine is None:
+                raise ValueError(f"项目记忆库不存在: {db_path}")
+            if args.note_command == "export":
+                result = export_note(engine, args.memory_id, base_dir / args.output, project_id=args.project)
+            else:
+                result = apply_note(engine, base_dir / args.source, project_id=args.project, write=writing)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
         if args.command == "list-legacy":
             from focal_mem.migration import list_legacy_projects
 
@@ -608,7 +687,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 0
                     target_workspace = str(selected_ws)
 
-            base_dir, db_path, existing_engine = _try_get_existing_engine(target_workspace, args.db)
+            read_only = args.command in {"export", "search", "status"} or (
+                args.command == "hook" and args.event == "session-start"
+            )
+            base_dir, db_path, existing_engine = _try_get_existing_engine(target_workspace, args.db, read_only=read_only)
             if existing_engine is None:
                 from focal_mem.dreamer import empty_dream_report
                 from focal_mem.engine import FocalEngine, empty_bootstrap_pack, empty_graph_result
@@ -655,7 +737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(json.dumps(empty_dream_report(project_id=args.project), ensure_ascii=False, indent=2))
                     return 0
                 if args.command == "export":
-                    pack = empty_bootstrap_pack(project_id=args.project)
+                    pack = empty_bootstrap_pack(project_id=args.project, max_chars=args.max_chars)
                     if args.format == "json":
                         print(json.dumps(pack, ensure_ascii=False, indent=2))
                     else:
@@ -741,7 +823,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "hydrate":
-            res = engine.hydrate_pointer(args.pointer_id, context_lines=args.context)
+            res = engine.hydrate_pointer(
+                args.pointer_id, context_lines=args.context, max_lines=args.max_lines, max_chars=args.max_chars
+            )
             print(res.model_dump_json(indent=2))
             return 0
 
@@ -755,17 +839,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "export":
             if args.format == "json":
-                pack = engine.bootstrap(project_id=args.project, task_hint=args.task, l2_limit=15)
+                pack = engine.bootstrap(
+                    project_id=args.project, task_hint=args.task, l2_limit=15, max_chars=args.max_chars
+                )
                 print(json.dumps(pack, ensure_ascii=False, indent=2))
             else:
-                print(engine.export_snapshot(project_id=args.project, task_hint=args.task))
+                print(engine.export_snapshot(project_id=args.project, task_hint=args.task, max_chars=args.max_chars))
             return 0
 
         if args.command == "hook":
             assert hook_payload is not None
             payload = hook_payload
             if args.event == "session-start":
-                pack = engine.bootstrap(project_id=args.project, l2_limit=8)
+                pack = engine.bootstrap(project_id=args.project, l2_limit=8, max_chars=args.max_chars)
                 has_data = any(
                     pack.get(k)
                     for k in ("l1_pinned", "open_conflicts", "l2_gist", "superseded_guardrails")

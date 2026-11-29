@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import mcp
@@ -970,6 +971,56 @@ def test_dynamic_global_mcp_real_stdio(tmp_path):
     assert (a / ".focal" / "focal.db").is_file()
     assert not list(b.iterdir())
     assert not (tmp_path / "must-not-use").exists()
+
+
+def test_three_stdio_clients_share_notes_and_pointers_across_processes(tmp_path: Path) -> None:
+    project = _workspace(tmp_path, "共享项目 # A")
+    isolated = _workspace(tmp_path, "独立项目 B")
+    (project / "来源.md").write_text("Cross-client source.\n", encoding="utf-8")
+    env = _dynamic_subprocess_env(tmp_path)
+    env["FOCAL_MEM_ALLOWED_ROOTS"] = os.pathsep.join(map(str, (project, isolated)))
+
+    async def scenario() -> None:
+        async with AsyncExitStack() as stack:
+            sessions = []
+            for _ in range(3):
+                transport = StdioServerParameters(
+                    command=sys.executable, args=["-m", "focal_mem", "mcp", "--workspace-routing"],
+                    cwd=tmp_path, env=env,
+                )
+                streams = await stack.enter_async_context(stdio_client(transport))
+                session = await stack.enter_async_context(ClientSession(*streams, read_timeout_seconds=15))
+                await session.initialize()
+                sessions.append(session)
+
+            async def call(session, workspace, name, **args):
+                result = await session.call_tool(name, {"workspace_path": str(workspace), **args})
+                assert not result.is_error, result.content
+                return json.loads(result.content[0].text)
+
+            for number, writer in enumerate(sessions, start=1):
+                title = f"Shared decision {number}"
+                record = (await call(
+                    writer, project, "memory_commit", title=title, content=f"Cross-client rule {number}.",
+                    file_path="来源.md", start_line=1, end_line=1,
+                ))["memory"]
+                pointer_id = record["pointers"][0]["id"]
+                for reader in sessions:
+                    if reader is writer:
+                        continue
+                    search = await call(reader, project, "graph_query", query=title)
+                    assert any(node["id"] == record["id"] for node in search["nodes"])
+                    snippet = await call(
+                        reader, project, "pointer_hydrate", pointer_id=pointer_id,
+                        context_lines=0, max_lines=1, max_chars=80,
+                    )
+                    assert snippet["pointer_id"] == pointer_id and "Cross-client source" in snippet["content"]
+
+            unrelated = await call(sessions[0], isolated, "graph_query", query="Shared decision")
+            assert unrelated["nodes"] == []
+            assert not list(isolated.iterdir())
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.skipif(os.name != "nt" or not _INSTALLED_PLUGIN.is_dir(), reason="需要 Windows 全局插件")
